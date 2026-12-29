@@ -102,6 +102,9 @@ def size_from_model(url: str, category: str) -> tuple[ParsedSize, int] | None:
         width, height, depth = extent_cm(read_header(url))
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         return None
+    if category == "wall_art" and height < depth / 5:
+        # Pictures are often modelled lying on their back; the viewer stands them up.
+        height, depth = depth, height
     ways = [(width, depth, 0), (depth, width, 1)]
     if category in _LONG_SIDE_FIRST and depth > width:
         ways.reverse()

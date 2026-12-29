@@ -46,7 +46,6 @@ _PRICE_AGE = timedelta(minutes=10)
 _LISTING_AGE = timedelta(hours=24)
 _KEPT_PER_CATEGORY = 8
 _KEPT_MODELS = 4
-_NO_SHOP_MODELS = {"plant"}
 _ENOUGH = 4
 # A whole home needs dozens of searches, and the catalogue sometimes asks for a pause.
 _PAUSES = (1.5, 4.0)
@@ -75,13 +74,13 @@ _PIECES: dict[str, tuple[str, float]] = {
     "office_chair": (r"chair|كرسي", 40),
     "bookcase": (r"book ?(?:case|shelf|shelves)|shelving|مكتبة", 40),
     "bathroom_vanity": (r"vanity|مغسل", 80),
-    "console_table": (r"console|entry(?:way)? table|كونسول", 40),
+    "console_table": (r"console|entry(?:way)? table|laptop table|كونسول", 40),
     "storage_cabinet": (r"cabinet|sideboard|cupboard|خزان", 50),
     "sideboard": (r"sideboard|buffet|credenza|cabinet|بوفيه", 60),
     "rug": (r"\brugs?\b|carpet|kilim|سجاد", 30),
     "side_table": (r"(?:side|end|accent|snack) table|طاولة", 20),
     "floor_lamp": (r"floor (?:\w+ )?lamp|standing lamp|أباجور|مصباح", 25),
-    "wall_art": (r"art|print|painting|canvas|poster|لوح", 15),
+    "wall_art": (r"art|print|painting|picture|canvas|poster|لوح", 15),
     "plant": (r"plant|tree|palm|monstera|نبت|شجر", 25),
 }
 # Pieces the names above would let in: work chairs at a dining table, wardrobes without doors.
@@ -274,8 +273,10 @@ def product_from_catalog(
 _ORDINARY = {
     "wall_art": re.compile(r"\b(?:poster|print|digital|pattern pdf|plans?)\b", re.IGNORECASE),
     "rug": re.compile(r"\b(?:print|outdoor|patio|pet)\b", re.IGNORECASE),
+    # Artificial plants are often sold as "in/outdoor".
+    "plant": re.compile(r"\boutdoor\b", re.IGNORECASE),
 }
-_ONLY_A_FILE = re.compile(r"download|printable|\bset of\b|\bpieces?\b", re.IGNORECASE)
+_ONLY_A_FILE = re.compile(r"download|printable|\bset of\b|\bpieces?\b|\bpack\b", re.IGNORECASE)
 
 
 def _measured(product: StudioProduct) -> StudioProduct:
@@ -416,31 +417,32 @@ class ShopifyCatalog:
 
         def one(category: str) -> list[StudioProduct]:
             query = (queries or {}).get(category) or search_words(category, style)
+            def look(words: str, **options: bool) -> list[StudioProduct]:
+                return self.search(
+                    words, category, price_max_usd=price_max_usd, style=style[:40] or None,
+                    **options,
+                )
+
             found: list[StudioProduct] = []
-            with_model: list[StudioProduct] = []
+            # A colour in the words can hide the only usable models, so it is tried without.
+            exact = () if queries else (model_words(category, style), model_words(category))
+            for words in dict.fromkeys(exact):
+                # Shops with 3D files often leave the condition out.
+                with_model = [p for p in look(words, stated_new=False) if p.model_url]
+                with ThreadPoolExecutor(max_workers=_KEPT_MODELS) as pool:
+                    found = [
+                        p for p in pool.map(_measured, with_model[:_KEPT_MODELS]) if p.model_url
+                    ]
+                if found:
+                    break
+            exact_count = len(found)
             # Many shops leave the size out, so later searches ask for it, then drop the style.
             spec = CATEGORIES[category]
             plain = f"{spec.second_query or spec.search_query} dimensions width depth cm"
-            exact = model_words(category, style)
-            for words in (exact, query, f"{query} dimensions cm", plain):
-                if words is exact and (queries or category in _NO_SHOP_MODELS):
-                    continue
+            for words in (query, f"{query} dimensions cm", plain):
                 known = {product.id for product in found}
-                found += [
-                    product
-                    for product in self.search(
-                        words, category, price_max_usd=price_max_usd, style=style[:40] or None,
-                        # Shops with 3D files often leave the condition out.
-                        stated_new=words is not exact,
-                    )
-                    if product.id not in known
-                ]
-                if words is exact:
-                    # Kept only for the models; the wider search follows in any case.
-                    with_model = [p for p in found if p.model_url][:_KEPT_MODELS]
-                    with ThreadPoolExecutor(max_workers=_KEPT_MODELS) as pool:
-                        found = [p for p in pool.map(_measured, with_model) if p.model_url]
-                elif sum(map(ready, found)) >= _ENOUGH + len(with_model):
+                found += [product for product in look(words) if product.id not in known]
+                if sum(map(ready, found)) >= _ENOUGH + exact_count:
                     break
             if rank and found:
                 order = rank(category, [{"id": p.id, "title": p.title} for p in found])

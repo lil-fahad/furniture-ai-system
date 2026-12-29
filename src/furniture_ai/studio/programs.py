@@ -200,8 +200,8 @@ CATEGORIES: dict[str, Category] = {
     "plant": Category(
         "نبتة صناعية",
         "artificial olive tree potted 150cm",
-        (15, 90),
-        (15, 90),
+        (15, 100),
+        (15, 100),
         150,
         usual_size=(50, 50, 150),
         sensible_usd=200,
@@ -276,9 +276,10 @@ _MODEL_NAMES = {
     "wardrobe": "wardrobe", "dresser": "chest of drawers", "dining_table": "dining table",
     "dining_chair": "chair", "desk": "desk", "office_chair": "office chair",
     "bookcase": "bookcase", "bathroom_vanity": "wash-stand with drawers",
-    "console_table": "console table", "storage_cabinet": "cabinet with doors",
+    "console_table": "VITTSJÖ laptop table", "storage_cabinet": "cabinet with doors",
     "sideboard": "sideboard", "rug": "rug 200x300", "side_table": "side table",
-    "floor_lamp": "floor lamp", "wall_art": "picture with frame",
+    "floor_lamp": "floor lamp", "wall_art": "PJÄTTERYD picture",
+    "plant": "FEJKA artificial potted plant 21 cm",
 }
 
 

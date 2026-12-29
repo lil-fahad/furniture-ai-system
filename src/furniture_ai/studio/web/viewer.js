@@ -127,6 +127,9 @@ window.StudioViewer = (() => {
     const { scene } = await modelReader().parseAsync(bytes, "");
     const turned = new T.Group(), fitted = new T.Group();
     turned.add(scene);
+    // Pictures are often modelled lying on their back.
+    const flat = new T.Box3().setFromObject(scene).getSize(new T.Vector3());
+    if (item.category === "wall_art" && flat.y < flat.z / 5) scene.rotation.x += Math.PI / 2;
     turned.rotation.y = (item.product.model_turn || 0) * Math.PI / 2;
     turned.updateMatrixWorld(true);
     const box = new T.Box3().setFromObject(turned), size = box.getSize(new T.Vector3()), centre = box.getCenter(new T.Vector3());
