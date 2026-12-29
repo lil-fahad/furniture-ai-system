@@ -15,10 +15,15 @@ window.StudioViewer = (() => {
     return new T.Mesh(geometry, material);
   }
 
+  // Tall pieces between the viewer and the room turn see-through, so nothing is hidden.
+  function fade(part, on) {
+    part.traverse((node) => { if (node.material && !node.isSprite) { node.castShadow = !on; node.material.transparent = on; node.material.opacity = on ? 0.22 : 1; node.material.depthWrite = !on; } });
+  }
+
   function planks(color) {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 512;
-    const pen = canvas.getContext("2d"), base = new T.Color(color);
+    const pen = canvas.getContext("2d"), base = new T.Color(color).lerp(new T.Color("#b9ab9a"), 0.3);
     for (let row = 0; row < 8; row++) for (let part = -1; part < 2; part++) {
       const shade = base.clone().multiplyScalar(0.9 + ((row * 7 + part * 5 + 11) % 6) * 0.035);
       pen.fillStyle = `#${shade.getHexString()}`;
@@ -33,7 +38,9 @@ window.StudioViewer = (() => {
     return texture;
   }
 
+  // Returns what hangs on the walls, to hide it together with a wall seen from behind.
   function drawShell(scene, room, palette) {
+    const hung = [];
     const points = room.polygon;
     const twiceArea = points.reduce((sum, p, i) => { const q = points[(i + 1) % points.length]; return sum + p.x * q.y - q.x * p.y; }, 0);
     const ring = twiceArea > 0 ? points : [...points].reverse();
@@ -66,7 +73,32 @@ window.StudioViewer = (() => {
       const frame = new T.MeshStandardMaterial({ color: "#fbfaf7", roughness: 0.6 }), inner = inset(6);
       if (kind === "door") scene.add(wallPanel(from, to, 0, 210, frame, 2, normal), wallPanel(inner.from, inner.to, 0, 204, new T.MeshStandardMaterial({ color: palette.wood, roughness: 0.6 }), 3, normal));
       else scene.add(wallPanel(from, to, 88, 215, frame, 2, normal), wallPanel(inner.from, inner.to, 94, 209, new T.MeshStandardMaterial({ color: "#cfe3ee", emissive: "#dcecf5", emissiveIntensity: 0.75, roughness: 0.2 }), 3, normal));
+      if (kind === "window") {
+        const group = new T.Group();
+        curtains(group, from, to, normal, palette.textile);
+        scene.add(group);
+        hung.push({ part: group, at: from, normal });
+      }
     }
+    return hung;
+  }
+
+  // Curtains finish the window; they are drawn only and are never on the shopping list.
+  function curtains(group, from, to, normal, color) {
+    const width = Math.hypot(to.x - from.x, to.y - from.y), ux = (to.x - from.x) / width, uy = (to.y - from.y) / width;
+    const cloth = new T.MeshStandardMaterial({ color: new T.Color(color).lerp(new T.Color("#ffffff"), 0.35), roughness: 1, side: T.DoubleSide });
+    const panel = Math.max(26, Math.min(55, width * 0.24)), low = 6, high = 238;
+    for (const [start, way] of [[-12, 1], [width + 12, -1]]) {
+      const shape = new T.PlaneGeometry(panel, high - low, 40, 1), spots = shape.attributes.position;
+      for (let i = 0; i < spots.count; i++) spots.setZ(i, Math.sin((spots.getX(i) / panel) * Math.PI * 11) * 2.4);
+      shape.computeVertexNormals();
+      const mesh = new T.Mesh(shape, cloth), along = start + way * panel / 2;
+      mesh.position.set(from.x + ux * along + normal.x * 8, (high + low) / 2, from.y + uy * along + normal.y * 8);
+      mesh.rotation.y = Math.atan2(normal.x, normal.y); mesh.castShadow = mesh.receiveShadow = true; group.add(mesh);
+    }
+    const rod = new T.Mesh(new T.CylinderGeometry(1.3, 1.3, width + 40, 12), new T.MeshStandardMaterial({ color: "#4a443d", metalness: 0.6, roughness: 0.4 }));
+    rod.position.set((from.x + to.x) / 2 + normal.x * 8, high + 1, (from.y + to.y) / 2 + normal.y * 8);
+    rod.rotation.set(0, Math.atan2(-uy, ux), Math.PI / 2, "YXZ"); group.add(rod);
   }
 
   function numberTag(text) {
@@ -79,38 +111,6 @@ window.StudioViewer = (() => {
     const tag = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(canvas), depthTest: false }));
     tag.scale.set(26, 26, 1);
     return tag;
-  }
-
-  // The photo's middle is nearly always the product, so its median colour stands for it.
-  const photoColors = new Map();
-  function photoColor(url, category) {
-    // A television usually fills the middle of a TV stand's photo.
-    const top = category === "tv_stand" ? 0.6 : 0.38;
-    if (!url) return Promise.resolve(null);
-    if (!photoColors.has(url)) photoColors.set(url, new Promise((done) => {
-      const image = new Image();
-      image.crossOrigin = "anonymous";
-      image.referrerPolicy = "no-referrer";
-      image.onerror = () => done(null);
-      image.onload = () => {
-        try {
-          const canvas = document.createElement("canvas"), side = 48;
-          canvas.width = canvas.height = side;
-          const pen = canvas.getContext("2d", { willReadFrequently: true });
-          pen.drawImage(image, image.width * 0.3, image.height * top, image.width * 0.4, image.height * 0.25, 0, 0, side, side);
-          const data = pen.getImageData(0, 0, side, side).data, channels = [[], [], []];
-          for (let i = 0; i < data.length; i += 4) {
-            // Pure white is the studio backdrop, not the product.
-            if (Math.min(data[i], data[i + 1], data[i + 2]) < 244) for (let c = 0; c < 3; c++) channels[c].push(data[i + c]);
-          }
-          if (channels[0].length < side * side * 0.12) { done(null); return; }
-          const [r, g, b] = channels.map((values) => values.sort((x, y) => x - y)[values.length >> 1]);
-          done(`rgb(${r},${g},${b})`);
-        } catch { done(null); }
-      };
-      image.src = url;
-    }));
-    return photoColors.get(url);
   }
 
   async function sizedModel(item, bytes) {
@@ -145,23 +145,30 @@ window.StudioViewer = (() => {
     sun.shadow.bias = -0.0004;
     sun.shadow.normalBias = 1.5;
     sun.shadow.radius = 5;
-    scene.add(new T.HemisphereLight("#fffdf8", "#e6dccd", 2.9), sun, sun.target);
-    if (room) drawShell(scene, room, palette);
+    scene.add(new T.HemisphereLight("#fffdf8", "#e6dccd", 2.3), sun, sun.target);
+    const hung = room ? drawShell(scene, room, palette) : [];
+    const facing = (item) => { const turn = -item.rotation_degrees * Math.PI / 180; return { x: Math.sin(turn), y: Math.cos(turn) }; };
 
     let closed = false;
-    const tags = [], loading = [];
-    const render = () => { if (!closed) renderer.render(scene, camera); };
+    const tags = [], loading = [], tall = [];
+    const seeThrough = (eye) => tall.forEach(({ place, item }) => {
+      const ex = eye ? eye.x - middle.x : 0, ez = eye ? eye.z - middle.z : 0, far = Math.hypot(ex, ez) || 1;
+      fade(place, ((item.center.x - middle.x) * ex + (item.center.y - middle.z) * ez) / far > reach * 0.12);
+    });
+    const hideHung = (eye) => hung.forEach(({ part, at, normal }) => { part.visible = (eye.x - at.x) * normal.x + (eye.z - at.y) * normal.y > 0; });
+    const render = () => { if (!closed) { if (room) { seeThrough(camera.position); hideHung(camera.position); } renderer.render(scene, camera); } };
     for (const item of items) {
       const place = new T.Group();
-      place.position.set(item.center.x, 0, item.center.y);
+      place.position.set(item.center.x, item.elevation_cm || 0, item.center.y);
       place.rotation.y = -item.rotation_degrees * Math.PI / 180;
-      let shape = window.StudioFurniture.build(item, palette, null);
+      let shape = window.StudioFurniture.build(item, palette);
       const replace = (next) => { place.remove(shape); shape = next; place.add(shape); render(); };
       place.add(shape);
-      if (item.number) { const tag = numberTag(String(item.number)); tag.position.y = item.height_cm + 22; tags.push(tag); place.add(tag); }
+      if (item.number) { const tag = numberTag(String(item.number)); tag.position.y = item.height_cm + (item.layer === "wall" ? 8 : 22); if (item.layer === "floor") tag.position.set(item.width_cm / 2 - 14, 12, item.depth_cm / 2 - 14); tags.push(tag); place.add(tag); }
       scene.add(place);
-      if (!item.product?.model_source) loading.push(photoColor(item.product?.image_url, item.category).then((color) => { if (color && !closed) replace(window.StudioFurniture.build(item, palette, color)); }));
-      else {
+      if (item.layer === "solid" && item.height_cm > 135 && item.width_cm > 55) tall.push({ place, item });
+      if (item.layer === "wall") hung.push({ part: place, at: item.center, normal: facing(item) });
+      if (item.product?.model_source) {
         loading.push(loadModel(item.product).then((bytes) => sizedModel(item, bytes)).then((model) => {
           if (closed) return;
           model.traverse((part) => { part.castShadow = part.receiveShadow = true; });
@@ -173,7 +180,7 @@ window.StudioViewer = (() => {
     const extent = new T.Box3();
     const points = room ? room.polygon : items.flatMap((i) => [{ x: i.center.x - i.width_cm / 2, y: i.center.y - i.depth_cm / 2 }, { x: i.center.x + i.width_cm / 2, y: i.center.y + i.depth_cm / 2 }]);
     points.forEach((p) => extent.expandByPoint(new T.Vector3(p.x, 0, p.y)));
-    extent.max.y = Math.max(...items.map((i) => i.height_cm), room ? 120 : 10);
+    extent.max.y = Math.max(...items.filter((i) => i.layer !== "wall").map((i) => i.height_cm), room ? 120 : 10);
     const middle = extent.getCenter(new T.Vector3()), reach = extent.getSize(new T.Vector3()).length();
     const controls = new T.OrbitControls(camera, renderer.domElement);
     controls.target.copy(middle);
@@ -183,15 +190,33 @@ window.StudioViewer = (() => {
     controls.addEventListener("change", render);
     let direction = new T.Vector3(0.6, 0.45, 1);
     if (room) {
-      // Look from the corner whose nearby pieces are lowest, so a wardrobe does not hide the room.
+      // Look from the corner that sees most fronts; the backs of sofas and beds say little.
       const corners = [[0.6, 0.9], [-0.6, 0.9], [0.6, -0.9], [-0.6, -0.9]];
-      const hidden = ([x, z]) => items.reduce((sum, i) => sum + Math.max(0, (i.center.x - middle.x) * x + (i.center.y - middle.z) * z) * i.height_cm * i.height_cm, 0);
-      const [x, z] = corners.reduce((best, corner) => (hidden(corner) < hidden(best) * 0.98 ? corner : best));
+      const fronts = ([x, z]) => items.reduce((sum, i) => { const f = facing(i); return i.layer === "floor" ? sum : sum + (f.x * x + f.y * z) * Math.min(i.width_cm, 220) * Math.min(i.height_cm, 120); }, 0);
+      const [x, z] = corners.reduce((best, corner) => (fronts(corner) > fronts(best) * 1.02 + 1 ? corner : best));
       direction = new T.Vector3(x, 0.72, z);
     }
     sun.position.copy(middle).addScaledVector(new T.Vector3(0.45, 1.1, 0.6), reach);
     sun.target.position.copy(middle);
     Object.assign(sun.shadow.camera, { left: -reach, right: reach, top: reach, bottom: -reach, near: 1, far: reach * 3 });
+
+    // Move back and slide until the whole floor and everything on it is in the picture.
+    function frame() {
+      const ways = direction.normalize(), corners = points.flatMap((p) => [new T.Vector3(p.x, 0, p.y), new T.Vector3(p.x, room ? 150 : extent.max.y, p.y)]);
+      let far = reach * 0.8;
+      const target = middle.clone();
+      for (let step = 0; step < 14; step++) {
+        camera.position.copy(target).addScaledVector(ways, far); camera.lookAt(target); camera.updateMatrixWorld(true);
+        const seen = corners.map((corner) => corner.clone().project(camera)), xs = seen.map((p) => p.x), ys = seen.map((p) => p.y);
+        const left = Math.min(...xs), right = Math.max(...xs), low = Math.min(...ys), high = Math.max(...ys);
+        const half = far * Math.tan(camera.fov * Math.PI / 360);
+        target.addScaledVector(new T.Vector3().setFromMatrixColumn(camera.matrixWorld, 0), (left + right) / 2 * half * camera.aspect);
+        target.addScaledVector(new T.Vector3().setFromMatrixColumn(camera.matrixWorld, 1), (low + high) / 2 * half);
+        far *= 0.5 + 0.5 * Math.max(right - left, high - low) / 1.86;
+      }
+      camera.position.copy(target).addScaledVector(ways, far);
+      controls.target.copy(target);
+    }
 
     let framed = false;
     const fit = () => {
@@ -200,7 +225,7 @@ window.StudioViewer = (() => {
       renderer.setSize(width, height);
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
-      if (!framed) { camera.position.copy(middle).addScaledVector(direction.normalize(), reach * (room ? 1.12 : 1.6)); framed = true; controls.update(); }
+      if (!framed) { frame(); framed = true; controls.update(); }
       render();
     };
     const watcher = new ResizeObserver(fit);
@@ -231,6 +256,7 @@ window.StudioViewer = (() => {
       lens.lookAt(centre);
       const before = renderer.getSize(new T.Vector2()), ratio = renderer.getPixelRatio();
       tags.forEach((tag) => { tag.visible = false; });
+      seeThrough(null); hideHung(lens.position);
       renderer.setPixelRatio(1); renderer.setSize(width, height, false); renderer.setClearColor("#f3efe8", 1);
       renderer.render(scene, lens);
       const blob = await new Promise((done) => renderer.domElement.toBlob(done, "image/png"));

@@ -7,10 +7,11 @@ import struct
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from email.message import EmailMessage
+from email.message import EmailMessage, Message
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 
 import pytest
 from fastapi.testclient import TestClient
@@ -81,6 +82,7 @@ API = "/api/v2/studio"
 @pytest.fixture(autouse=True)
 def no_live_catalogue(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("SHOPIFY_CATALOG", "0")
+    monkeypatch.setattr("furniture_ai.studio.colors.photo_color", lambda url, category: None)
     get_shopify_settings.cache_clear()
     yield
     get_shopify_settings.cache_clear()
@@ -674,6 +676,12 @@ def shop_catalog(*entries: dict[str, Any], calls: list[Any] | None = None) -> Sh
         ("Sofa", "Carton size: 200 x 90 x 60 cm", "sofa", None),
         ("3 seater sofa", "Seat size: 180 x 66 x 45 cm", "sofa", None),
         ("Sofa", "250 x 90 x 85", "sofa", None),
+        ("Beige rug\n4' x 6'", "", "rug", (182.9, 121.9, None)),
+        ("Rug - 200 x 290 cm", "160 x 230 cm\n240 x 340 cm", "rug", (290, 200, None)),
+        ("Rug", "160 x 230 cm\n200 x 290 cm", "rug", None),
+        ("Lamp", "Ø 15.7″ x H 61″ / Dia 40cm x H 155cm", "floor_lamp", (39.9, 39.9, 154.9)),
+        ("Canvas 60x90 cm", "", "wall_art", (60, 3, 90)),
+        ("Canvas", '24"H x 18"', "wall_art", (45.7, 3, 61)),
     ],
 )
 def test_size_from_shop_text(
@@ -681,7 +689,44 @@ def test_size_from_shop_text(
 ) -> None:
     size = size_from_text(title, description, category)
     actual = (size.width_cm, size.depth_cm, size.height_cm) if size else None
-    assert actual == (pytest.approx(expected, abs=0.1) if expected else None)
+    assert bool(actual) == bool(expected)
+    for value, wanted in zip(actual or (), expected or (), strict=True):
+        assert value == (None if wanted is None else pytest.approx(wanted, abs=0.1))
+
+
+def test_missing_size_is_an_estimate_only_for_pieces_that_hardly_differ() -> None:
+    price = {"price": {"amount": 40000, "currency": "SAR"}}
+    bare = {"description": {"plain": "Comfortable"}, "variant": price}
+    [chair] = shop_catalog(listing(title="Office chair", **bare)).search("x", "office_chair")
+    assert (chair.width_cm, chair.size_source) == (65, SizeSource.USUAL)
+    [tree] = shop_catalog(listing(title="Olive tree 180 cm", **bare)).search("x", "plant")
+    assert (tree.height_cm, tree.size_source) == (180, SizeSource.USUAL)
+    bare["variant"] = {"price": {"amount": 90000, "currency": "SAR"}}
+    [sofa] = shop_catalog(listing(**bare)).search("x", "sofa")
+    assert not sofa.placeable
+
+
+def test_sensible_prices_are_offered_before_dear_ones() -> None:
+    dear = listing(key="dearsofa1", variant={"price": {"amount": 900000, "currency": "USD"}})
+    fair = listing(key="fairsofa1")
+    result = shop_catalog(dear, fair).fetch(["sofa"])
+    assert [product.id for product in result.products] == ["shopify-fairsofa1"]
+    assert [p.id for p in shop_catalog(dear).fetch(["sofa"]).products] == ["shopify-dearsofa1"]
+
+
+def test_catalogue_pause_request_is_respected(monkeypatch: pytest.MonkeyPatch) -> None:
+    pauses: list[float] = []
+
+    def busy(*_: Any, **__: Any) -> Any:
+        raise HTTPError("https://catalog.shopify.com", 429, "slow down", Message(), None)
+
+    monkeypatch.setattr("furniture_ai.studio.shopify_catalog.urlopen", busy)
+    monkeypatch.setattr("furniture_ai.studio.shopify_catalog.time.sleep", pauses.append)
+    with pytest.raises(MarketplaceError, match="limit"):
+        ShopifyCatalog(
+            ShopifyCatalogSettings(_env_file=None, shopify_catalog=True)
+        ).search("sofa", "sofa")
+    assert pauses == [1.5, 4.0]
 
 
 def test_catalogue_listing_keeps_its_source_price_and_link() -> None:

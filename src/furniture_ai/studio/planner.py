@@ -19,7 +19,9 @@ from furniture_ai.layout import rectangle
 from furniture_ai.studio.programs import Slot
 
 PASSAGE_CM = 50.0
-_ANCHOR_TRIALS = 14
+_STARTS_PER_WALL = 5
+_MAX_LAYOUTS = 3
+_MAX_DOOR_SWEEP_CM = 110.0
 
 
 @dataclass(frozen=True)
@@ -80,7 +82,9 @@ class RoomSpace:
         self.boundary = self.polygon.buffer(0.5, join_style="mitre")
         # A door leaf sweeps roughly its own width into the room.
         self.door_zones = [
-            door.buffer(max(door.length, 70), cap_style="flat").intersection(self.boundary)
+            door.buffer(
+                min(max(door.length, 70), _MAX_DOOR_SWEEP_CM), cap_style="flat"
+            ).intersection(self.boundary)
             for door in self.doors
         ]
         self.area_m2 = self.polygon.area / 10_000
@@ -91,6 +95,8 @@ class RoomPlan:
     placed: list[Placed]
     missing: list[Slot]
     blocked: list[str]
+    layout: int = 0
+    layout_count: int = 1
 
 
 def _walls(polygon: Polygon) -> list[tuple[float, float, float, float, float, float, float]]:
@@ -128,9 +134,20 @@ class RoomPlanner:
         shape = pose.footprint()
         if not self.space.boundary.covers(shape):
             return None
+        if slot.layer == "wall":
+            openings = [*self.space.doors, *self.space.windows]
+            near = shape.buffer(6)
+            taken = [other.shape for other in placed if other.slot.layer == "wall"]
+            if any(near.intersects(item) for item in [*openings, *taken]):
+                return None
+            return Placed(slot, 0, Option(pose.width, pose.depth), pose, shape, None)
         if any(shape.intersection(zone).area > 1 for zone in self.space.door_zones):
             return None
+        if slot.layer == "floor":
+            return Placed(slot, 0, Option(pose.width, pose.depth), pose, shape, None)
         for other in placed:
+            if other.slot.layer != "solid":
+                continue
             if shape.intersection(other.shape).area > 1e-6:
                 return None
             if (
@@ -224,7 +241,7 @@ class RoomPlanner:
                 at(shift, side * (sideways + extra), 90.0 if side > 0 else 270.0)
                 for side in (1, -1)
                 for extra in (0, 20)
-                for shift in (0, 20)
+                for shift in (30, 15, 0)
             ]
         if slot.relation == "around":
             return self._chair_poses(slot, option, anchor, at)
@@ -245,6 +262,106 @@ class RoomPlanner:
         end = table.width / 2 + slot.gap + option.depth / 2
         poses.extend([at(0, end, 90), at(0, -end, 270)])
         return poses
+
+    def _wing_poses(self, slot: Slot, option: Option, anchor: Pose) -> list[Pose]:
+        """Seats along the side walls, turned towards each other, as in a majlis."""
+        fx, fy = anchor.front
+        rx, ry = anchor.right
+        ranked = []
+        for _, pose in self._wall_poses(slot, option):
+            px, py = pose.front
+            dx, dy = pose.cx - anchor.cx, pose.cy - anchor.cy
+            sideways = dx * rx + dy * ry
+            # Its front must look back across the main seat.
+            if abs(px * fx + py * fy) > 0.1 or (px * rx + py * ry) * sideways > 0:
+                continue
+            start = dx * fx + dy * fy - pose.width / 2 - anchor.depth / 2
+            window = any(pose.footprint().buffer(12).intersects(w) for w in self.space.windows)
+            ranked.append((abs(start) / 100 + (0.1 if window else 0), pose))
+        ranked.sort(key=lambda item: (item[0], item[1].cx, item[1].cy))
+        return [pose for _, pose in ranked]
+
+    def _under_poses(self, slot: Slot, option: Option, anchor: Placed) -> list[Pose]:
+        """A rug that joins its group; one too small for the group would look lost."""
+        pose = anchor.pose
+        category = anchor.slot.category
+        aside = (0.0,)
+        if category == "dining_table":
+            shifts, need = (0.0, 12.0, -12.0), (pose.width + 50, pose.depth + 50)
+            aside = (0.0, 20.0, -20.0)
+        elif category == "coffee_table":
+            shifts, need = (0.0, 20.0, -20.0), (pose.width + 40, pose.depth + 30)
+        elif category == "bed":
+            middle = (pose.depth - option.depth) / 2 + 45
+            shifts, need = (middle, middle - 30, middle - 60), (pose.width + 30, 0)
+        else:
+            start = pose.depth / 2 + option.depth / 2
+            shifts, need = (start - 25, start - 45, start - 5), (pose.width * 0.6, 0)
+        if option.width < need[0] or option.depth < need[1]:
+            return []
+        fx, fy = pose.front
+        rx, ry = pose.right
+        return [
+            Pose(pose.cx + fx * s + rx * a, pose.cy + fy * s + ry * a, pose.angle,
+                 option.width, option.depth)
+            for a in aside
+            for s in shifts
+        ]
+
+    def _above_poses(self, option: Option, anchor: Pose) -> list[Pose]:
+        """On the wall behind the anchor, centred over it."""
+        if option.width > anchor.width * 1.05:
+            return []
+        fx, fy = anchor.front
+        rx, ry = anchor.right
+        back = ShapelyPoint(
+            anchor.cx - fx * anchor.depth / 2, anchor.cy - fy * anchor.depth / 2
+        )
+        gap = self.space.polygon.exterior.distance(back)
+        if gap > 30:
+            return []
+        away = anchor.depth / 2 + gap - option.depth / 2
+        return [
+            Pose(anchor.cx - fx * away + rx * side, anchor.cy - fy * away + ry * side,
+                 anchor.angle, option.width, option.depth)
+            for side in (0.0, anchor.width / 6, -anchor.width / 6)
+        ]
+
+    def _corner_poses(
+        self, option: Option, anchor: Pose | None, placed: Sequence[Placed]
+    ) -> list[Pose]:
+        """The room's corners: next to the anchor, or else the brightest one off the door."""
+        corners = []
+        for before, after in zip(self.walls, [*self.walls[1:], *self.walls[:1]], strict=True):
+            turn = before[2] * after[3] - before[3] * after[2]
+            if turn < 0.5 or math.hypot(
+                before[0] + before[2] * before[4] - after[0],
+                before[1] + before[3] * before[4] - after[1],
+            ) > 5:
+                continue
+            for extra in (0.0, 15.0):
+                inset = option.width / 2 + 6 + extra
+                corners.append(Pose(
+                    after[0] + (before[5] + after[5]) * inset,
+                    after[1] + (before[6] + after[6]) * inset,
+                    _angle_facing(after[5], after[6]), option.width, option.depth,
+                ))
+
+        def rank(pose: Pose) -> float:
+            if anchor is not None:
+                return math.hypot(pose.cx - anchor.cx, pose.cy - anchor.cy)
+            point = ShapelyPoint(pose.cx, pose.cy)
+            light = min((point.distance(w) for w in self.space.windows), default=0.0)
+            door = min((point.distance(d) for d in self.space.doors), default=0.0)
+            return light - 0.5 * door
+
+        # One piece per corner: a lamp and a plant together only crowd it.
+        taken = [item.pose for item in placed if item.slot.relation == "corner"]
+        free = [
+            pose for pose in corners
+            if all(math.hypot(pose.cx - p.cx, pose.cy - p.cy) > 100 for p in taken)
+        ]
+        return sorted(free, key=rank)
 
     def _center_poses(self, option: Option) -> list[Pose]:
         center = self.space.polygon.centroid
@@ -289,9 +406,18 @@ class RoomPlanner:
             return [pose for _, pose in self._wall_poses(slot, option)]
         if slot.relation == "center":
             return self._center_poses(option)
-        anchor = next((item.pose for item in placed if item.slot.key == slot.anchor), None)
-        if anchor is None:
+        support = next((item for item in placed if item.slot.key == slot.anchor), None)
+        if slot.relation == "corner":
+            return self._corner_poses(option, support.pose if support else None, placed)
+        if support is None:
             return []
+        anchor = support.pose
+        if slot.relation == "under":
+            return self._under_poses(slot, option, support)
+        if slot.relation == "above":
+            return self._above_poses(option, anchor)
+        if slot.relation == "wing":
+            return self._wing_poses(slot, option, anchor)
         if slot.relation == "opposite":
             return self._opposite_poses(slot, option, anchor)
         return self._relative_poses(slot, option, anchor, index)
@@ -317,12 +443,15 @@ class RoomPlanner:
                 best = found
         return best
 
-    def _unreachable(self, placed: Sequence[Placed]) -> list[str]:
-        """Slots a person cannot walk to through a PASSAGE_CM wide path."""
+    def _unreachable(
+        self, placed: Sequence[Placed], passage: float = PASSAGE_CM
+    ) -> list[str]:
+        """Slots a person cannot walk to through a path of this width."""
+        placed = [item for item in placed if item.slot.layer == "solid"]
         if not placed:
             return []
         obstacles = unary_union([item.shape for item in placed])
-        walkable = self.space.polygon.difference(obstacles).buffer(-PASSAGE_CM / 2)
+        walkable = self.space.polygon.difference(obstacles).buffer(-passage / 2)
         parts = list(getattr(walkable, "geoms", [walkable]))
         parts = [part for part in parts if not part.is_empty]
         if not parts:
@@ -334,48 +463,133 @@ class RoomPlanner:
         return [
             item.slot.key
             for item in placed
-            if item.access is not None and item.access.distance(entry) > PASSAGE_CM / 2
+            if item.access is not None and item.access.distance(entry) > passage / 2
         ]
 
-    def plan(self, slots: Sequence[Slot], options: dict[str, list[Option]]) -> RoomPlan:
-        active = [slot for slot in slots if self.space.area_m2 >= slot.min_area_m2]
-        if not active:
-            return RoomPlan([], [], [])
-        first, rest = active[0], active[1:]
-        starts: list[list[Placed]] = []
-        for option in options.get(first.key, []):
-            trials = 0
+    def _discomfort(self, placed: Sequence[Placed]) -> float:
+        """How far a layout is from what a decorator would accept. Lower is better."""
+        if not placed:
+            return 0.0
+        poses = {item.slot.key: item.pose for item in placed if item.index == 0}
+        size = math.sqrt(self.space.polygon.area)
+        main = placed[0].pose
+        fx, fy = main.front
+        total = 0.0
+        # Furniture pushed to one side leaves the other half of the room looking empty.
+        weight = sum(item.shape.area for item in placed)
+        cx = sum(item.pose.cx * item.shape.area for item in placed) / weight
+        cy = sum(item.pose.cy * item.shape.area for item in placed) / weight
+        centre = self.space.polygon.centroid
+        total += 1.2 * math.hypot(cx - centre.x, cy - centre.y) / size
+        # A comfortable way through, not only a possible one.
+        total += 0.25 * len(self._unreachable(placed, 75))
+        for door in self.space.doors:
+            middle = door.interpolate(0.5, normalized=True)
+            dx, dy = middle.x - main.cx, middle.y - main.cy
+            far = math.hypot(dx, dy) or 1.0
+            # Sitting or lying with the door behind you is uncomfortable.
+            total += 0.3 * (1 - (dx * fx + dy * fy) / far) / 2
+            total += 0.4 * max(0.0, 1 - far / 200)
+        shape = main.footprint().buffer(15)
+        if any(shape.intersects(window) for window in self.space.windows):
+            total += 0.45 if placed[0].slot.category == "bed" else 0.1
+        screen = poses.get("tv_stand")
+        if screen is not None:
+            dx, dy = screen.cx - main.cx, screen.cy - main.cy
+            eyes = dx * fx + dy * fy - (screen.depth - main.depth) / 2 - main.depth / 2
+            total += max(0.0, abs(eyes - 280) - 60) / 200
+            total += abs(dx * main.right[0] + dy * main.right[1]) / 80
+        wings = [item.pose for item in placed if item.slot.relation == "wing"]
+        for wing in wings:
+            along = (wing.cx - main.cx) * fx + (wing.cy - main.cy) * fy
+            total += max(0.0, along - wing.width / 2 - main.depth / 2) / 150
+        # The first piece should sit in the middle of its wall unless it prefers a corner.
+        if placed[0].slot.prefer == "middle" and placed[0].slot.relation == "wall":
+            rx, ry = main.right
+            far_side = LineString([
+                (main.cx - rx * 5000, main.cy - ry * 5000),
+                (main.cx + rx * 5000, main.cy + ry * 5000),
+            ]).intersection(self.space.polygon)
+            total += 1.2 * far_side.centroid.distance(ShapelyPoint(main.cx, main.cy)) / size
+        return total
+
+    def _starts(self, first: Slot, options: Sequence[Option]) -> list[tuple[int, Placed]]:
+        """A few well-spaced positions along every wall for the room's main piece."""
+        starts: list[tuple[int, Placed]] = []
+        for number, option in enumerate(options):
+            tried: dict[float, list[Pose]] = {}
             for pose in self._poses(first, option, [], 0):
+                known = tried.setdefault(pose.angle, [])
+                if len(known) >= _STARTS_PER_WALL or any(
+                    math.hypot(pose.cx - p.cx, pose.cy - p.cy) < 40 for p in known
+                ):
+                    continue
                 item = self._fits(first, pose, [])
                 if item is None:
                     continue
-                starts.append([Placed(first, 0, option, pose, item.shape, item.access)])
-                trials += 1
-                if trials >= _ANCHOR_TRIALS:
-                    break
+                known.append(pose)
+                starts.append(
+                    (number, Placed(first, 0, option, pose, item.shape, item.access))
+                )
             # Real products come first; a smaller size is explored only as a
             # fallback once the preferred one has had its chance.
-            if len(starts) >= _ANCHOR_TRIALS * 2:
+            if len({number for number, _ in starts}) >= 2:
                 break
-        if not starts:
-            starts = [[]]
+        return starts
 
-        best: tuple[tuple[float, ...], list[Placed]] | None = None
-        for order, start in enumerate(starts):
-            placed = list(start)
+    def _finish(self, placed: Sequence[Placed], decor: Sequence[Slot],
+                options: dict[str, list[Option]]) -> list[Placed]:
+        """Add rugs, pictures, lamps and plants where they do not close a way through."""
+        result = list(placed)
+        blocked = len(self._unreachable(result))
+        for slot in decor:
+            added = self._place_slot(slot, options.get(slot.key, []), result)
+            if added and len(self._unreachable([*result, *added])) <= blocked:
+                result.extend(added)
+        return result
+
+    def plan(
+        self, slots: Sequence[Slot], options: dict[str, list[Option]], layout: int = 0
+    ) -> RoomPlan:
+        active = [slot for slot in slots if self.space.area_m2 >= slot.min_area_m2]
+        core = [slot for slot in active if not slot.decor]
+        if not core:
+            return RoomPlan([], [], [])
+        first, rest = core[0], core[1:]
+        starts = self._starts(first, options.get(first.key, []))
+
+        ranked: list[tuple[tuple[float, ...], list[Placed]]] = []
+        for number, start in starts or [(0, None)]:
+            placed = [start] if start else []
             for slot in rest:
                 placed.extend(self._place_slot(slot, options.get(slot.key, []), placed))
             keys = {item.slot.key for item in placed}
-            missing_required = sum(slot.required and slot.key not in keys for slot in active)
+            missing = sum(slot.required and slot.key not in keys for slot in core)
             blocked = len(self._unreachable(placed))
-            key = (missing_required, blocked, -len(keys), -len(placed), order)
-            if best is None or key < best[0]:
-                best = (key, placed)
-        assert best is not None
-        chosen = best[1]
+            ranked.append((
+                (missing, blocked, -len(keys), -len(placed), number, self._discomfort(placed)),
+                placed,
+            ))
+        ranked.sort(key=lambda entry: entry[0])
+
+        # Alternatives must furnish the room as fully as the best one, around another wall.
+        layouts: list[list[Placed]] = []
+        for key, placed in ranked:
+            same = any(
+                known and placed and known[0].pose.angle == placed[0].pose.angle
+                for known in layouts
+            )
+            if key[:3] <= ranked[0][0][:3] and not same and len(layouts) < _MAX_LAYOUTS:
+                layouts.append(placed)
+        layout %= len(layouts)
+        chosen = self._finish(
+            layouts[layout], [slot for slot in active if slot.decor], options
+        )
         keys = {item.slot.key for item in chosen}
         return RoomPlan(
             placed=chosen,
-            missing=[slot for slot in active if slot.required and slot.key not in keys],
+            missing=[slot for slot in core if slot.required and slot.key not in keys],
             blocked=sorted(set(self._unreachable(chosen))),
+            layout=layout,
+            layout_count=len(layouts),
         )

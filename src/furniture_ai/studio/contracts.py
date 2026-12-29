@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from furniture_ai.contracts import FloorPlanAnalysis, LayoutValidationReport, OpeningKind, Point
-from furniture_ai.studio.programs import CATEGORIES, ROOM_PROGRAMS
+from furniture_ai.studio.programs import CATEGORIES, ROOM_PROGRAMS, Layer
 from furniture_ai.studio.sizes import plausible
 
 MAX_ROOMS = 30
@@ -80,12 +80,21 @@ class ManualRoom(_Strict):
         return self
 
 
+class PlanOpening(_Strict):
+    """A door or window as a line on the plan picture."""
+
+    kind: OpeningKind
+    start: Point
+    end: Point
+
+
 class PlanRoom(_Strict):
     id: str = Field(min_length=1, max_length=60, pattern=r"^[A-Za-z0-9_-]+$")
     name: str = Field(default="", max_length=80)
     room_type: str
     polygon: list[Point] = Field(min_length=3, max_length=200)
     openings: list[WallOpening] = Field(default_factory=list, max_length=12)
+    lines: list[PlanOpening] = Field(default_factory=list, max_length=20)
 
     _type = field_validator("room_type")(_known_room_type)
 
@@ -130,6 +139,8 @@ class ProductSource(StrEnum):
 class SizeSource(StrEnum):
     LISTING = "listing_attributes"
     USER = "user_entered"
+    # The shop states none; this is the usual size of such a piece.
+    USUAL = "usual_for_type"
     UNKNOWN = "unknown"
 
 
@@ -170,6 +181,8 @@ class StudioProduct(_Strict):
     price_max_usd: float | None = Field(default=None, ge=0)
     # The shop's own price and currency, when it is not in dollars.
     price_text: str | None = Field(default=None, max_length=60)
+    # Read from the listing photo, to match pieces with each other.
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-f]{6}$")
     minimum_order: int | None = Field(default=None, ge=1)
     unit: str | None = Field(default=None, max_length=60)
     supplier_name: str | None = Field(default=None, max_length=300)
@@ -398,6 +411,10 @@ class StudioDesignRequest(_Strict):
     style: str = Field(default="", max_length=40)
     # "<room id>:<slot key>" or a category name, mapped to a saved product id.
     choices: dict[str, str] = Field(default_factory=dict, max_length=400)
+    # Which of a room's alternative layouts to show, by room id.
+    layouts: dict[str, int] = Field(default_factory=dict, max_length=MAX_ROOMS)
+    # Rugs, lamps, pictures, side tables and plants.
+    decor: bool = True
 
     @model_validator(mode="after")
     def exactly_one_input(self) -> Self:
@@ -421,6 +438,9 @@ class StudioItem(_Strict):
     depth_cm: float
     height_cm: float
     rotation_degrees: float
+    layer: Layer = "solid"
+    # Height of the piece's underside above the floor.
+    elevation_cm: float = 0
     product: StudioProduct | None = None
     search_url: str
 
@@ -435,6 +455,8 @@ class StudioRoomResult(_Strict):
     polygon: list[Point]
     openings: list[dict[str, object]]
     items: list[StudioItem]
+    layout: int = 0
+    layout_count: int = 1
     notes: list[str]
 
 
@@ -453,6 +475,9 @@ class StudioDesignResult(_Strict):
     total_usd: float
     total_sar: float
     over_budget: bool
+    # The colours the wooden and upholstered pieces were matched to.
+    wood_tone: str | None = None
+    textile_tone: str | None = None
     notes: list[str]
     floor_plan: FloorPlanAnalysis
     validation: LayoutValidationReport

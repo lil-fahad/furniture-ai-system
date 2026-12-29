@@ -1,4 +1,4 @@
-"""Find rooms on a plan whose doors and windows leave gaps in the walls."""
+"""Find rooms on a plan, and the doors and windows that leave gaps in their walls."""
 
 from __future__ import annotations
 
@@ -7,12 +7,16 @@ import numpy as np
 from PIL import Image
 from shapely.geometry import Polygon
 
-from furniture_ai.contracts import FloorPlanAnalysis, Point, Room
+from furniture_ai.contracts import FloorPlanAnalysis, Opening, OpeningKind, Point, Room
 from furniture_ai.floorplan import FloorPlanAnalyzer
 
 _GAP_FRACTIONS = (0.03, 0.05, 0.07, 0.09, 0.12, 0.15, 0.18, 0.22)
 _WORK_SIZE = 1000
 _MIN_ROOM_FRACTION = 0.012
+# Openings outside these shares of the whole plan are drawing noise or open-plan rooms.
+_OPENING_FRACTIONS = (0.035, 0.3)
+
+Gap = tuple[OpeningKind, tuple[float, float], tuple[float, float]]
 
 
 def _wall_mask(gray: np.ndarray) -> np.ndarray:
@@ -94,13 +98,70 @@ def _padded(gray: np.ndarray, pad: int) -> np.ndarray:
     return cv2.copyMakeBorder(gray, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
 
 
+def _runs(flags: np.ndarray) -> list[tuple[int, int]]:
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], flags.astype(np.int8), [0]))))
+    return list(zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True))
+
+
+def _gaps(room: Polygon, walls: np.ndarray, dark: np.ndarray, span: float) -> list[Gap]:
+    """Where the wall around a room is interrupted: windows keep thin lines, doors do not."""
+    distance = cv2.distanceTransform(walls, cv2.DIST_L2, 3)
+    thickness = 2 * float(np.percentile(distance[walls > 0], 95))
+    # The outline was straightened, so the wall may start a little inside or outside it.
+    slack = int(max(6, 0.012 * span))
+    reach = np.arange(-slack, int(slack + 1.6 * thickness) + 1)
+    points = list(room.exterior.coords)
+    if room.exterior.is_ccw:
+        points.reverse()
+    height, width = walls.shape
+    found: list[Gap] = []
+    for (x0, y0), (x1, y1) in zip(points, points[1:], strict=False):
+        length = float(np.hypot(x1 - x0, y1 - y0))
+        if length < _OPENING_FRACTIONS[0] * span:
+            continue
+        ux, uy = (x1 - x0) / length, (y1 - y0) / length
+        along = np.arange(int(length) + 1)
+        # Reversed to clockwise in image axes, so (-uy, ux) points out of the room.
+        xs = np.rint(x0 + ux * along[:, None] - uy * reach[None, :]).astype(int)
+        ys = np.rint(y0 + uy * along[:, None] + ux * reach[None, :]).astype(int)
+        xs, ys = np.clip(xs, 0, width - 1), np.clip(ys, 0, height - 1)
+        solid = (walls[ys, xs] > 0).any(axis=1)
+        # A few stray pixels do not divide one opening into two.
+        for start, end in _runs(solid):
+            if end - start < 4 and start > 0 and end < len(solid):
+                solid[start:end] = False
+        ink = dark[ys, xs] > 0
+        strokes = ((ink[:, 1:] & ~ink[:, :-1]).sum(axis=1)) + ink[:, 0]
+        for start, end in _runs(~solid):
+            if not _OPENING_FRACTIONS[0] <= (end - start) / span <= _OPENING_FRACTIONS[1]:
+                continue
+            middle = strokes[start + 3 : end - 3]
+            kind = (
+                OpeningKind.WINDOW
+                if middle.size and (middle >= 2).mean() > 0.6
+                else OpeningKind.DOOR
+            )
+            found.append((
+                kind,
+                (x0 + ux * start, y0 + uy * start),
+                (x0 + ux * end, y0 + uy * end),
+            ))
+    return found
+
+
 def extract_rooms(image: Image.Image) -> list[Polygon]:
+    return [room for room, _ in extract_plan(image)]
+
+
+def extract_plan(image: Image.Image) -> list[tuple[Polygon, list[Gap]]]:
     gray = np.asarray(image.convert("L"))
     scale = min(1.0, _WORK_SIZE / max(gray.shape))
     if scale < 1.0:
         gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     pad = int(max(gray.shape) * max(_GAP_FRACTIONS)) + 5
-    walls = _wall_mask(_padded(gray, pad))
+    padded = _padded(gray, pad)
+    walls = _wall_mask(padded)
+    _, dark = cv2.threshold(padded, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     ys, xs = np.nonzero(walls)
     if xs.size == 0:
         return []
@@ -109,23 +170,29 @@ def extract_rooms(image: Image.Image) -> list[Polygon]:
     for fraction in _GAP_FRACTIONS:
         best = _merge(best, _rooms_for_gap(walls, max(3, int(span * fraction))))
     height, width = gray.shape
+
+    def original(x: float, y: float) -> tuple[float, float]:
+        return (
+            min(max((x - pad) / scale, 0.0), width / scale),
+            min(max((y - pad) / scale, 0.0), height / scale),
+        )
+
     result = []
     for polygon in best:
-        points = [
-            (
-                min(max((x - pad) / scale, 0.0), width / scale),
-                min(max((y - pad) / scale, 0.0), height / scale),
-            )
-            for x, y in polygon.exterior.coords[:-1]
+        outline = Polygon([original(x, y) for x, y in polygon.exterior.coords[:-1]])
+        gaps = [
+            (kind, original(*start), original(*end))
+            for kind, start, end in _gaps(polygon, walls, dark, float(span))
         ]
-        result.append(Polygon(points))
-    result.sort(key=lambda p: (round(p.centroid.y / 50), p.centroid.x))
+        result.append((outline, gaps))
+    result.sort(key=lambda item: (round(item[0].centroid.y / 50), item[0].centroid.x))
     return result
 
 
 def read_plan(image: Image.Image) -> FloorPlanAnalysis:
-    """Return room outlines only. Room types and scale are left for the person."""
-    polygons = extract_rooms(image)
+    """Room outlines, doors and windows. Room types and scale are left for the person."""
+    plan = extract_plan(image)
+    polygons = [polygon for polygon, _ in plan]
     method = "opencv-gap-closing"
     if not polygons:
         fallback = FloorPlanAnalyzer().analyze(image)
@@ -145,11 +212,22 @@ def read_plan(image: Image.Image) -> FloorPlanAnalysis:
         )
         for index, polygon in enumerate(polygons[:30], start=1)
     ]
+    openings = [
+        Opening(
+            id=f"room-{index}-{kind.value}-{number}",
+            kind=kind,
+            start=Point(x=start[0], y=start[1]),
+            end=Point(x=end[0], y=end[1]),
+        )
+        for index, (_, gaps) in enumerate(plan[:30], start=1)
+        for number, (kind, start, end) in enumerate(gaps[:20], start=1)
+    ]
     warnings = [] if rooms else ["No enclosed rooms were found; draw them on the plan"]
     return FloorPlanAnalysis(
         source_width=image.width,
         source_height=image.height,
         rooms=rooms,
+        openings=openings,
         warnings=warnings,
         analysis_method=method,
     )

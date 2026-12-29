@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -34,13 +35,16 @@ from furniture_ai.studio.marketplace import (
     Ranker,
 )
 from furniture_ai.studio.programs import CATEGORIES, SAR_PER_USD, search_words
-from furniture_ai.studio.sizes import size_from_text
+from furniture_ai.studio.sizes import size_from_text, usual_size
 
 _ENDPOINT = "https://catalog.shopify.com/api/ucp/mcp"
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _PRICE_AGE = timedelta(minutes=10)
 _LISTING_AGE = timedelta(hours=24)
-_KEPT_PER_CATEGORY = 3
+_KEPT_PER_CATEGORY = 6
+_ENOUGH = 4
+# A whole home needs dozens of searches, and the catalogue sometimes asks for a pause.
+_PAUSES = (1.5, 4.0)
 # Currencies with an official dollar peg convert exactly; others are shown as the shop states.
 _PER_USD = {"USD": 1.0, "SAR": SAR_PER_USD, "AED": 3.6725, "QAR": 3.64, "BHD": 0.376, "OMR": 0.3845}
 _THREE_DECIMALS = {"BHD", "KWD", "OMR", "JOD", "TND", "IQD", "LYD"}
@@ -68,6 +72,12 @@ _PIECES: dict[str, tuple[str, float]] = {
     "bathroom_vanity": (r"vanity|مغسل", 80),
     "console_table": (r"console|entry(?:way)? table|كونسول", 40),
     "storage_cabinet": (r"cabinet|sideboard|cupboard|خزان", 50),
+    "sideboard": (r"sideboard|buffet|credenza|cabinet|بوفيه", 60),
+    "rug": (r"\brugs?\b|carpet|kilim|سجاد", 30),
+    "side_table": (r"(?:side|end|accent|snack) table|طاولة", 20),
+    "floor_lamp": (r"floor (?:\w+ )?lamp|standing lamp|أباجور|مصباح", 25),
+    "wall_art": (r"art|print|painting|canvas|poster|لوح", 15),
+    "plant": (r"plant|tree|palm|monstera|نبت|شجر", 25),
 }
 # Corner and set listings state the size of one part, not the floor they take.
 _NOT_FURNITURE = re.compile(
@@ -197,6 +207,10 @@ def product_from_catalog(
         f"{_plain(entry.get('description'))}\n{_plain(variant.get('description'))}",
         category,
     )
+    source = SizeSource.LISTING if size else SizeSource.UNKNOWN
+    if size is None:
+        size = usual_size(f"{options} {title}", category)
+        source = SizeSource.USUAL if size else source
     usd, price_text = _price(variant.get("price"))
     seller = variant.get("seller")
     seller = seller if isinstance(seller, dict) else {}
@@ -215,8 +229,8 @@ def product_from_catalog(
             width_cm=size.width_cm if size else None,
             depth_cm=size.depth_cm if size else None,
             height_cm=size.height_cm if size else None,
-            size_source=SizeSource.LISTING if size else SizeSource.UNKNOWN,
-            size_text=size.raw if size else None,
+            size_source=source,
+            size_text=(size.raw or None) if size else None,
             source=ProductSource.SHOPIFY_CATALOG,
             style=style,
             retrieved_at=datetime.now(UTC).isoformat(timespec="seconds"),
@@ -225,12 +239,24 @@ def product_from_catalog(
         raise MarketplaceError("The catalogue entry has no usable link or title") from exc
 
 
+# Words that rule out furniture but are ordinary for these pieces.
+_ORDINARY = {
+    "wall_art": re.compile(r"\b(?:poster|print|digital|pattern pdf|plans?)\b", re.IGNORECASE),
+    "rug": re.compile(r"\b(?:print|outdoor|patio|pet)\b", re.IGNORECASE),
+}
+_ONLY_A_FILE = re.compile(r"download|printable|\bset of\b|\bpieces?\b", re.IGNORECASE)
+
+
 def _suits(product: StudioProduct, category: str, price_max_usd: float | None) -> bool:
     names, floor = _PIECES[category]
+    if category == "wall_art" and _ONLY_A_FILE.search(product.title):
+        return False
+    ordinary = _ORDINARY.get(category)
+    title = ordinary.sub(" ", product.title) if ordinary else product.title
     price = product.price_max_usd
     return bool(
         re.search(names, product.title, re.IGNORECASE)
-        and not _NOT_FURNITURE.search(product.title)
+        and not _NOT_FURNITURE.search(title)
         and (price is None or price >= floor)
         and (price_max_usd is None or (price is not None and price <= price_max_usd))
     )
@@ -258,8 +284,15 @@ class ShopifyCatalog:
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         )
         try:
-            with urlopen(request, timeout=20) as response:  # noqa: S310 - fixed https host
-                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+            for wait in (*_PAUSES, None):
+                try:
+                    with urlopen(request, timeout=20) as response:  # noqa: S310 - fixed host
+                        raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                    break
+                except HTTPError as exc:
+                    if exc.code != 429 or wait is None:
+                        raise
+                    time.sleep(wait)
             payload = json.loads(raw) if len(raw) <= _MAX_RESPONSE_BYTES else None
         except HTTPError as exc:
             if exc.code == 429:
@@ -322,11 +355,19 @@ class ShopifyCatalog:
     ) -> ProductFetchResult:
         """A few alternatives per category, preferring those with a stated size and price."""
 
+        def ready(product: StudioProduct) -> bool:
+            return (
+                product.size_source is SizeSource.LISTING
+                and product.price_max_usd is not None
+                and product.price_max_usd <= CATEGORIES[product.category].sensible_usd
+            )
+
         def one(category: str) -> list[StudioProduct]:
             query = (queries or {}).get(category) or search_words(category, style)
             found: list[StudioProduct] = []
             # Many shops leave the size out, so later searches ask for it, then drop the style.
-            plain = f"{CATEGORIES[category].search_query} dimensions width depth cm"
+            spec = CATEGORIES[category]
+            plain = f"{spec.second_query or spec.search_query} dimensions width depth cm"
             for words in (query, f"{query} dimensions cm", plain):
                 known = {product.id for product in found}
                 found += [
@@ -336,12 +377,19 @@ class ShopifyCatalog:
                     )
                     if product.id not in known
                 ]
-                if any(p.placeable and p.price_max_usd is not None for p in found):
+                if sum(map(ready, found)) >= _ENOUGH:
                     break
             if rank and found:
                 order = rank(category, [{"id": p.id, "title": p.title} for p in found])
                 found = [p for key in order for p in found if p.id == key] or found
-            usable = [p for p in found if p.placeable and p.price_max_usd is not None]
+            usable = [p for p in found if ready(p)] or [
+                p for p in found if p.placeable and p.price_max_usd is not None
+            ]
+            if not any(ready(p) for p in usable):
+                # Only dear ones or estimates: a stated size first, then the lower price.
+                usable.sort(key=lambda p: (
+                    p.size_source is not SizeSource.LISTING, p.price_max_usd or 0
+                ))
             return usable[:_KEPT_PER_CATEGORY] or found[:1]
 
         products: list[StudioProduct] = []
@@ -404,6 +452,8 @@ def _age(product: StudioProduct) -> timedelta:
 
 def _keep_own_facts(fresh: StudioProduct, saved: StudioProduct) -> StudioProduct:
     kept: dict[str, Any] = {"model_source": saved.model_source, "model_turn": saved.model_turn}
+    if fresh.image_url == saved.image_url:
+        kept["color"] = saved.color
     if saved.size_source is SizeSource.USER or not fresh.placeable:
         for name in ("width_cm", "depth_cm", "height_cm", "size_source", "size_text"):
             kept[name] = getattr(saved, name)
@@ -434,6 +484,7 @@ def refresh(products: list[StudioProduct], catalog: ShopifyCatalog | None) -> li
             continue
         blank: dict[str, Any] = {"price_min_usd": None, "price_max_usd": None, "price_text": None}
         if _age(product) > _LISTING_AGE:
-            blank |= {"title": CATEGORIES[product.category].label_ar, "image_url": None}
+            label = CATEGORIES[product.category].label_ar
+            blank |= {"title": label, "image_url": None, "color": None}
         renewed[product.id] = product.model_copy(update=blank)
     return [renewed.get(product.id, product) for product in products]

@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 from shapely.geometry import Polygon, box
 
 from furniture_ai.api_entry import app
+from furniture_ai.studio.colors import main_color
 from furniture_ai.studio.contracts import (
     ManualRoom,
     ProductSource,
@@ -115,6 +116,73 @@ def test_tv_faces_the_sofa() -> None:
     assert turn == pytest.approx(180)
 
 
+def test_majlis_seats_face_each_other_across_the_main_seat() -> None:
+    door = {"kind": "door", "wall": "bottom", "offset_cm": 220, "width_cm": 100}
+    result = design([room(room_type="majlis", width_cm=550, length_cm=450, openings=[door])])
+    items = {item.slot: item for item in result.rooms[0].items}
+    main, left, right = (items[f"majlis_{name}"] for name in ("main", "second", "third"))
+    assert (left.rotation_degrees - right.rotation_degrees) % 360 == 180
+    assert (main.rotation_degrees - left.rotation_degrees) % 180 == 90
+
+
+def test_finishing_touches_take_no_floor_and_can_be_left_out() -> None:
+    window = {"kind": "window", "wall": "left", "offset_cm": 120, "width_cm": 150}
+    plan = room(room_type="bedroom", width_cm=460, length_cm=420, openings=[DOOR, window])
+    result = design([plan])
+    items = {item.slot: item for item in result.rooms[0].items}
+    assert (items["rug"].layer, items["wall_art"].layer) == ("floor", "wall")
+    assert items["wall_art"].elevation_cm >= items["bed"].height_cm
+    standing = {item.category for item in result.floor_plan.rooms[0].furniture}
+    assert result.validation.valid and not standing & {"rug", "wall_art"}
+    bare = design([plan], decor=False).rooms[0].items
+    assert {item.slot for item in bare} == {"bed", "nightstand", "wardrobe", "dresser"}
+
+
+def test_finishing_touches_are_dropped_before_the_budget_breaks() -> None:
+    rug = product("1600000003", category="rug", width_cm=300, depth_cm=200, price_max_usd=400)
+    result = design([room()], [product(), rug], budget_usd=350)
+    assert not result.over_budget
+    assert [line.product.category for line in result.purchase] == ["sofa"]
+    assert any("ميزانيتك" in note for note in result.notes)
+
+
+def test_room_offers_other_layouts_that_are_also_valid() -> None:
+    first = design([room()])
+    count = first.rooms[0].layout_count
+    assert count > 1
+    turns = set()
+    for number in range(count):
+        result = design([room()], layouts={"r1": number})
+        assert result.validation.valid
+        assert result.rooms[0].layout == number
+        turns.add(result.rooms[0].items[0].rotation_degrees)
+    assert len(turns) == count
+    assert design([room()], layouts={"r1": count}).rooms == first.rooms
+
+
+def test_wooden_pieces_are_matched_to_one_tone() -> None:
+    def table(number: int, category: str, color: str, width: float) -> StudioProduct:
+        return product(
+            f"160000000{number}", category=category, color=color, width_cm=width, depth_cm=40,
+            price_max_usd=200,
+        )
+
+    dark, light = "#4a2f1d", "#d8b98c"
+    stands = [table(1, "tv_stand", light, 180), table(2, "tv_stand", dark, 180)]
+    result = design([room()], [*stands, table(3, "coffee_table", dark, 100)])
+    items = {item.slot: item for item in result.rooms[0].items}
+    assert result.wood_tone == dark
+    assert items["tv_stand"].product is not None
+    assert items["tv_stand"].product.color == dark
+
+
+def test_photo_color_ignores_the_white_backdrop() -> None:
+    photo = Image.new("RGB", (200, 200), "white")
+    photo.paste((120, 80, 40), (70, 60, 130, 140))
+    assert main_color(photo, "sofa") == "#785028"
+    assert main_color(Image.new("RGB", (200, 200), "white"), "sofa") is None
+
+
 def test_l_shaped_room_leaves_the_missing_corner_empty() -> None:
     cut = {"corner": "top_right", "width_cm": 200, "length_cm": 150}
     result = design([room(room_type="bedroom", width_cm=550, length_cm=450, cut=cut)])
@@ -206,6 +274,30 @@ def test_plan_with_open_doors_and_windows_yields_every_room() -> None:
     expected = sorted([500 * 420, 500 * 350, 500 * 280, 500 * 350])
     for found, real in zip(sorted(r.area for r in rooms), expected, strict=True):
         assert found == pytest.approx(real, rel=0.12)
+
+
+def test_doors_and_windows_are_read_from_the_plan_and_kept_clear(client: TestClient) -> None:
+    plan = client.post(
+        f"{API}/plan", files={"image": ("p.png", floor_plan_png(), "image/png")}
+    ).json()
+    lines = {
+        r["id"]: [
+            {name: o[name] for name in ("kind", "start", "end")}
+            for o in plan["openings"] if o["id"].startswith(f"{r['id']}-")
+        ]
+        for r in plan["rooms"]
+    }
+    kinds = sorted(tuple(sorted(line["kind"] for line in found)) for found in lines.values())
+    assert kinds == [("door",), ("door", "door"), ("door", "door"), ("door", "door", "window")]
+    rooms = [
+        {"id": r["id"], "room_type": "living_room", "polygon": r["polygon"],
+         "lines": lines[r["id"]]}
+        for r in plan["rooms"]
+    ]
+    body = {"plan": {"rooms": rooms, "scale": {"room_id": rooms[0]["id"], "real_cm": 500}}}
+    result = client.post(f"{API}/design", json=body).json()
+    assert result["validation"]["valid"]
+    assert not any("لم يُحدد باب" in note for r in result["rooms"] for note in r["notes"])
 
 
 def test_blank_image_asks_for_drawing_instead_of_inventing_a_room(client: TestClient) -> None:

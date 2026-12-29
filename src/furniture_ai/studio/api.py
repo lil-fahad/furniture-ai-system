@@ -32,6 +32,7 @@ from furniture_ai.studio.alibaba_api import (
     code_from_address,
     get_alibaba_settings,
 )
+from furniture_ai.studio.colors import with_colors
 from furniture_ai.studio.contracts import (
     AlibabaConnectFinish,
     AlibabaConnection,
@@ -267,6 +268,9 @@ def options(
                 "id": key,
                 "label": ROOM_LABELS_AR[key],
                 "categories": list(dict.fromkeys(slot.category for slot in slots)),
+                "core_categories": list(
+                    dict.fromkeys(slot.category for slot in slots if not slot.decor)
+                ),
             }
             for key, slots in ROOM_PROGRAMS.items()
         ],
@@ -361,8 +365,10 @@ def _save_fetched(products: list[StudioProduct], store: ProductStore) -> list[St
                     "size_source": SizeSource.USER,
                 }
             )
-        kept.append(store.save(product))
-    return kept
+        if previous and previous.image_url == product.image_url:
+            product = product.model_copy(update={"color": previous.color})
+        kept.append(product)
+    return [store.save(product) for product in with_colors(kept)]
 
 
 def _search_products(

@@ -118,7 +118,7 @@ _WORDS = {
 _NAME = "|".join(sorted(_WORDS, key=len, reverse=True))
 _MEASURE = r"millimeters?|centimeters?|inch(?:es)?|mm|cm|in|سم|\"|m(?![a-z])"
 _PART = (
-    rf"(?:({_NAME})\s*[:=]?\s*)?({_NUMBER})\s*(?:({_MEASURE})(?![a-wyz]))?"
+    rf"(?:({_NAME})\s*[:=]?\s*)?({_NUMBER})\s*(?:({_MEASURE})(?:(?<=\")|(?![a-wyz])))?"
     rf"\s*\(?(?:({_NAME})(?![a-wyz]))?\)?"
 )
 _FREE_TRIPLE = re.compile(rf"(?<![\d.a-z]){_PART}\s*x\s*{_PART}\s*x\s*{_PART}")
@@ -130,6 +130,83 @@ _NAMED_SIDE = re.compile(
 
 def _factor(unit: str) -> float:
     return 1.0 if unit == "سم" else _UNITS[unit]
+
+
+# A round piece states its diameter and height: "Ø 40 x H 155 cm", "Dia 40cm x H 155cm".
+_ROUND = re.compile(
+    rf"(?:[øö∅]|(?<![a-z])d(?:ia(?:m(?:eter|ètre)?)?)?\.?)\s*[:=]?\s*({_NUMBER})\s*({_MEASURE})?"
+    rf"[^\dx]{{0,14}}x\s*h(?:eight)?\.?\s*[:=]?\s*({_NUMBER})\s*({_MEASURE})"
+)
+_PAIR = re.compile(
+    rf"(?<![\d.x])({_NUMBER})\s*({_MEASURE})?\s*([wlh]\b)?\s*x\s*({_NUMBER})\s*({_MEASURE})?"
+    rf"(?!\s*x|[\d.])"
+)
+_FEET_PAIR = re.compile(
+    r"(\d{1,2})\s*(?:'|ft)\s*(\d{1,2})?\s*\"?\s*x\s*(\d{1,2})\s*(?:'|ft)\s*(\d{1,2})?"
+)
+_ART_DEPTH_CM = 3.0
+
+
+def _flat(line: str, category: str) -> list[ParsedSize]:
+    """Rugs and pictures state two numbers: the sides that are seen."""
+    pairs = [
+        (float(a) * 30.48 + float(b or 0) * 2.54, float(c) * 30.48 + float(d or 0) * 2.54, raw)
+        for a, b, c, d, raw in (
+            (*match.groups(), match.group(0)) for match in _FEET_PAIR.finditer(line)
+        )
+    ]
+    for match in _PAIR.finditer(line):
+        first, unit, name, second, last = match.groups()
+        if name == "h":
+            first, unit, second, last = second, last or unit, first, unit or last
+        # Rugs of 100 or more are always in centimetres, also when the shop leaves that out.
+        assumed = "cm" if category == "rug" and min(float(first), float(second)) >= 80 else None
+        measure = last or unit or assumed
+        if measure:
+            pairs.append((
+                float(first) * _factor(unit or measure), float(second) * _factor(measure),
+                match.group(0),
+            ))
+    found = []
+    for first, second, raw in pairs:
+        if category == "rug":
+            size = _footprint((first, second), None, category, raw)
+        elif plausible(category, first, _ART_DEPTH_CM) and 25 <= second <= 160:
+            size = ParsedSize(round(first, 1), _ART_DEPTH_CM, round(second, 1), raw.strip()[:200])
+        else:
+            size = None
+        if size:
+            found.append(size)
+    return found
+
+
+def _rounds(line: str, category: str) -> list[ParsedSize]:
+    found = []
+    for match in _ROUND.finditer(line):
+        across, unit, height, last = match.groups()
+        size = _footprint(
+            (float(across) * _factor(unit or last),) * 2,
+            float(height) * _factor(last), category, match.group(0),
+        )
+        if size:
+            found.append(size)
+    return found
+
+
+def usual_size(title: str, category: str) -> ParsedSize | None:
+    """The usual size for pieces that hardly differ, with the height when the title has it."""
+    usual = CATEGORIES[category].usual_size
+    if usual is None:
+        return None
+    width, depth, height = usual
+    if category == "plant":
+        stated = re.search(rf"({_NUMBER})\s*({_MEASURE})", title.lower())
+        tall = float(stated.group(1)) * _factor(stated.group(2)) if stated else height
+        if not 60 <= tall <= 230:
+            tall = height
+        width = depth = round(tall / 3, 1)
+        height = tall
+    return ParsedSize(width, depth, round(height, 1), "")
 
 
 def _footprint(
@@ -170,6 +247,12 @@ def _triples(line: str, category: str) -> list[ParsedSize]:
     return found
 
 
+def _sizes(line: str, category: str) -> list[ParsedSize]:
+    if category in {"rug", "wall_art"}:
+        return _flat(line, category)
+    return _triples(line, category) or _rounds(line, category)
+
+
 def size_from_text(title: str, description: str, category: str) -> ParsedSize | None:
     """The one size a shop page states. Several different sizes means the buyer must pick."""
 
@@ -179,10 +262,10 @@ def size_from_text(title: str, description: str, category: str) -> ParsedSize | 
         text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", re.sub(r"[×*]", "x", text))
         return [" ".join(line.split()) for line in re.split(r"[\n;•|]", text) if line.strip()]
 
-    in_title = [size for line in lines(title) for size in _triples(line, category)]
+    in_title = [size for line in lines(title) for size in _sizes(line, category)]
     body = lines(description)
-    everywhere = in_title or [size for line in body for size in _triples(line, category)]
-    if not everywhere:
+    everywhere = in_title or [size for line in body for size in _sizes(line, category)]
+    if not everywhere and category not in {"rug", "wall_art"}:
         sides: dict[str, set[float]] = {}
         for line in body:
             match = _NAMED_SIDE.match(line)
@@ -203,8 +286,15 @@ def size_from_text(title: str, description: str, category: str) -> ParsedSize | 
 
     def same(a: ParsedSize, b: ParsedSize) -> bool:
         # The same size repeated in inches and centimetres differs by rounding.
-        return abs(a.width_cm - b.width_cm) <= 3 and abs(a.depth_cm - b.depth_cm) <= 3
+        near = 3 if category not in {"rug", "wall_art"} else 9
+        return (
+            abs(a.width_cm - b.width_cm) <= near
+            and abs(a.depth_cm - b.depth_cm) <= near
+            and (category != "wall_art" or abs((a.height_cm or 0) - (b.height_cm or 0)) <= near)
+        )
 
+    if not everywhere:
+        return None
     if all(same(everywhere[0], other) for other in everywhere):
         return everywhere[0]
     # The variant on sale often names its own length, such as "180cm".

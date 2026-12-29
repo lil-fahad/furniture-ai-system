@@ -7,6 +7,7 @@ from statistics import median
 from shapely.affinity import scale as scale_polygon
 from shapely.affinity import translate
 from shapely.geometry import LineString, Polygon, box
+from shapely.geometry import Point as ShapelyPoint
 
 from furniture_ai.constraints import validate_layout_constraints
 from furniture_ai.contracts import (
@@ -19,10 +20,12 @@ from furniture_ai.contracts import (
     Unit,
 )
 from furniture_ai.geometry import room_polygon_from_coordinates
+from furniture_ai.studio.colors import difference, shared_tone
 from furniture_ai.studio.contracts import (
     ManualRoom,
     PlanInput,
     PurchaseLine,
+    SizeSource,
     StudioDesignRequest,
     StudioDesignResult,
     StudioItem,
@@ -38,6 +41,7 @@ from furniture_ai.studio.programs import (
     ROOM_LABELS_AR,
     ROOM_PROGRAMS,
     SAR_PER_USD,
+    STYLES,
     Slot,
 )
 
@@ -52,12 +56,14 @@ class _Room:
         room_type: str,
         polygon: Polygon,
         openings: Sequence[WallOpening],
+        lines: Sequence[tuple[OpeningKind, LineString]] = (),
     ) -> None:
         self.id = room_id
         self.name = name.strip() or ROOM_LABELS_AR[room_type]
         self.room_type = room_type
         self.polygon = polygon
         self.openings = [(item.kind, _opening_line(polygon, item)) for item in openings]
+        self.openings += lines
 
 
 def _opening_line(polygon: Polygon, opening: WallOpening) -> LineString:
@@ -115,7 +121,19 @@ def _plan_rooms(plan: PlanInput) -> list[_Room]:
         polygon = scale_polygon(polygons[room.id], factor, factor, origin=(0, 0))
         if polygon.area < 5_000 or polygon.area > 25_000_000:
             raise ValueError("The scale gives an impossible room size; check the measurement")
-        result.append(_Room(room.id, room.name, room.room_type, polygon, room.openings))
+        lines = []
+        for item in room.lines:
+            # Detected on the wall's face, so it is moved onto the outline itself.
+            ends = [
+                polygon.exterior.interpolate(
+                    polygon.exterior.project(ShapelyPoint(p.x * factor, p.y * factor))
+                )
+                for p in (item.start, item.end)
+            ]
+            line = LineString(ends)
+            if line.length >= 30:
+                lines.append((item.kind, line))
+        result.append(_Room(room.id, room.name, room.room_type, polygon, room.openings, lines))
     return result
 
 
@@ -132,6 +150,7 @@ def _options(
     choices: dict[str, str],
     cheapest_first: bool,
     style: str,
+    tones: dict[str, str | None],
 ) -> list[Option]:
     ideal = slot.sizes[0][0]
     matching = [
@@ -148,9 +167,17 @@ def _options(
 
     def rank(product: StudioProduct) -> tuple[bool, float, str]:
         off_style = bool(style) and product.style != style
-        # 15 cm away from the ideal length counts as much as paying the usual price again.
-        misfit = abs((product.width_cm or 0) - ideal) / 15
-        score = price(product) if cheapest_first else misfit + price(product) / usual
+        # 20 cm away from the ideal length, or a plainly different colour, counts as much
+        # as paying the usual price again.
+        misfit = abs((product.width_cm or 0) - ideal) / 20
+        tone = tones.get(CATEGORIES[product.category].finish)
+        clash = difference(product.color, tone) / 25 if product.color and tone else 0.6
+        guess = 0.5 if product.size_source is SizeSource.USUAL else 0
+        score = (
+            price(product)
+            if cheapest_first
+            else misfit + clash + guess + price(product) / usual
+        )
         return off_style, score, product.id
 
     matching.sort(key=rank)
@@ -160,6 +187,27 @@ def _options(
         matching.sort(key=lambda product, chosen=chosen: product.id != chosen)
     real = [Option(p.width_cm or 0, p.depth_cm or 0, p.id) for p in matching]
     return real + [Option(width, depth) for width, depth in slot.sizes]
+
+
+def _tones(
+    categories: Sequence[str], products: Sequence[StudioProduct], style: str
+) -> dict[str, str | None]:
+    """One wood colour and one fabric colour that the available products can share."""
+    preset = STYLES.get(style)
+    tones: dict[str, str | None] = {}
+    for finish in ("wood", "textile"):
+        groups = [
+            [
+                product.color
+                for product in products
+                if product.category == category and product.placeable and product.color
+                and (not style or product.style == style)
+            ]
+            for category in dict.fromkeys(categories)
+            if CATEGORIES[category].finish == finish
+        ]
+        tones[finish] = shared_tone(groups, getattr(preset, finish) if preset else None)
+    return tones
 
 
 def _room_notes(
@@ -185,7 +233,9 @@ def _room_notes(
         notes.append("لم يُحدد باب لهذه الغرفة، فقد تقع قطعة أمامه. أضف الباب ثم أعد التصميم.")
     unsourced = {item.slot.key for item in plan.placed if item.option.product_id is None}
     for slot in ROOM_PROGRAMS[room.room_type]:
-        if slot.key in unsourced and any(option.product_id for option in options[slot.key]):
+        if slot.decor or slot.key not in unsourced:
+            continue
+        if any(option.product_id for option in options[slot.key]):
             label = CATEGORIES[slot.category].label_ar
             notes.append(f"منتجات «{label}» المحفوظة لا تناسب مقاس الغرفة.")
     return notes
@@ -220,10 +270,19 @@ def design_home(
         _plan_rooms(request.plan) if request.plan else _manual_rooms(request.manual_rooms)
     )
     result = _compose(rooms, request, saved_products, cheapest_first=False)
-    if result.over_budget:
-        cheaper = _compose(rooms, request, saved_products, cheapest_first=True)
-        if cheaper.total_usd < result.total_usd:
-            return cheaper
+    if not result.over_budget:
+        return result
+    cheaper = _compose(rooms, request, saved_products, cheapest_first=True)
+    if cheaper.total_usd < result.total_usd:
+        result = cheaper
+    if result.over_budget and request.decor:
+        plain = _compose(
+            rooms, request.model_copy(update={"decor": False}), saved_products,
+            cheapest_first=True,
+        )
+        if plain.total_usd < result.total_usd:
+            plain.notes.append("حُذف السجاد والإضاءة واللوحات والنباتات لتقترب من ميزانيتك.")
+            result = plain
     return result
 
 
@@ -240,26 +299,47 @@ def _compose(
     contract_openings: list[Opening] = []
     used: Counter[str] = Counter()
     number = 0
+    programs = {
+        room.id: [s for s in ROOM_PROGRAMS[room.room_type] if request.decor or not s.decor]
+        for room in rooms
+    }
+    tones = _tones(
+        [slot.category for slots in programs.values() for slot in slots],
+        saved_products,
+        request.style,
+    )
 
     for room in rooms:
-        slots = ROOM_PROGRAMS[room.room_type]
+        slots = programs[room.id]
         options = {
             slot.key: _options(
-                room.id, slot, products, request.choices, cheapest_first, request.style
+                room.id, slot, products, request.choices, cheapest_first, request.style,
+                tones,
             )
             for slot in slots
         }
         doors = [line for kind, line in room.openings if kind is OpeningKind.DOOR]
         windows = [line for kind, line in room.openings if kind is OpeningKind.WINDOW]
-        plan = RoomPlanner(RoomSpace(room.polygon, doors, windows)).plan(slots, options)
+        plan = RoomPlanner(RoomSpace(room.polygon, doors, windows)).plan(
+            slots, options, request.layouts.get(room.id, 0)
+        )
 
         items: list[StudioItem] = []
+        heights: dict[str, float] = {}
         for placed in plan.placed:
             number += 1
             category = CATEGORIES[placed.slot.category]
             product = products.get(placed.option.product_id or "")
             if product:
                 used[product.id] += 1
+            height = (product.height_cm if product else None) or category.height_cm
+            heights[placed.slot.key] = height
+            # Pictures hang at eye level, or a hand above what stands below them.
+            elevation = (
+                max(150 - height / 2, heights.get(placed.slot.anchor or "", 0) + 15)
+                if placed.slot.layer == "wall"
+                else 0
+            )
             items.append(
                 StudioItem(
                     id=f"{room.id}-{placed.slot.key}-{placed.index + 1}",
@@ -270,8 +350,10 @@ def _compose(
                     center=Point(x=placed.pose.cx, y=placed.pose.cy),
                     width_cm=placed.pose.width,
                     depth_cm=placed.pose.depth,
-                    height_cm=(product.height_cm if product else None) or category.height_cm,
+                    height_cm=height,
                     rotation_degrees=placed.pose.angle,
+                    layer=placed.slot.layer,
+                    elevation_cm=elevation,
                     product=product,
                     search_url=search_page_url(placed.slot.category, placed.pose.width),
                 )
@@ -307,6 +389,8 @@ def _compose(
                         source_product_id=item.product.id if item.product else None,
                     )
                     for item in items
+                    # Overlap is an error between pieces that stand on the floor only.
+                    if item.layer == "solid"
                 ],
             )
         )
@@ -324,6 +408,8 @@ def _compose(
                     for opening in openings
                 ],
                 items=items,
+                layout=plan.layout,
+                layout_count=plan.layout_count,
                 notes=_room_notes(room, plan, options, products),
             )
         )
@@ -357,6 +443,8 @@ def _compose(
         total_usd=total,
         total_sar=round(total * SAR_PER_USD, 2),
         over_budget=request.budget_usd is not None and total > request.budget_usd,
+        wood_tone=tones["wood"],
+        textile_tone=tones["textile"],
         notes=notes,
         floor_plan=floor_plan,
         validation=validate_layout_constraints(floor_plan),

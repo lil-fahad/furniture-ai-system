@@ -41,6 +41,9 @@ svg{display:block;width:100%;height:auto}
 #plan-canvas{margin-bottom:12px;touch-action:pan-y}
 #plan-canvas.drawing{touch-action:none;cursor:crosshair}
 #plan-canvas polygon,#plan-canvas .draft{fill:var(--accent);fill-opacity:.22;stroke:var(--accent)}
+#plan-canvas line{stroke:#d9571c;stroke-linecap:round}
+#plan-canvas line.window{stroke:#1f6fd6}
+.detected>div{display:grid;grid-template-columns:24px minmax(0,150px) auto;gap:8px;align-items:center;margin-bottom:8px}
 #plan-canvas text{fill:#0c3b2c;stroke:#fff;paint-order:stroke;font-weight:700;text-anchor:middle}
 .product{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:12px;align-items:start;border-top:1px solid var(--line);padding:12px 0}
 .product img,.product .noimg{width:64px;height:64px;object-fit:cover;border-radius:6px;background:var(--floor)}
@@ -49,7 +52,11 @@ a{color:var(--accent);overflow-wrap:anywhere}
 .size-form{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-top:8px}
 .size-form label{width:92px;margin:0}
 .result-room{border-top:1px solid var(--line);padding:18px 0}
-.view{display:flex;gap:8px}
+.view{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.tones{display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+.tones span{display:inline-flex;gap:6px;align-items:center}
+.tones svg{width:22px;height:22px}
+.rug{fill-opacity:.35;stroke-dasharray:5 3}.art{fill:var(--accent);stroke:var(--accent);stroke-width:2}
 .view button{padding:6px 12px}
 .drawing-box{max-width:620px;margin:0 auto 12px}
 .floor{fill:var(--floor);stroke:var(--wall);stroke-linejoin:miter}

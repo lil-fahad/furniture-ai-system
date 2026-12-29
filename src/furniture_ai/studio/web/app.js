@@ -5,7 +5,7 @@
   const WALLS = { bottom: "السفلي", top: "العلوي", right: "الأيمن", left: "الأيسر" };
   const state = {
     mode: "manual", manual: [], plan: null, planUrl: null, products: [], options: null,
-    result: null, view: {}, choices: {}, style: "modern_warm", searched: new Set(), inquiries: null, photos: {}, key: sessionStorage.getItem("service-key") || "",
+    result: null, view: {}, choices: {}, layouts: {}, style: "modern_warm", searched: new Set(), inquiries: null, photos: {}, key: sessionStorage.getItem("service-key") || "",
   };
   let counter = 0;
 
@@ -174,11 +174,31 @@
     const largest = Math.max(0, ...plan.rooms.map((room) => room.area));
     state.plan = {
       width: plan.source_width, height: plan.source_height,
-      rooms: plan.rooms.map((room) => ({ id: room.id, polygon: room.polygon, type: room.area === largest ? "living_room" : "bedroom", openings: [] })),
+      rooms: plan.rooms.map((room) => ({ id: room.id, polygon: room.polygon, type: room.area === largest ? "living_room" : "bedroom", openings: [],
+        lines: plan.openings.filter((line) => line.id.startsWith(`${room.id}-`)).map(({ kind, start, end }) => ({ kind, start, end })) })),
     };
+    $("scale-cm").value = "";
+    delete $("scale-cm").dataset.typed;
     $("plan-work").hidden = false;
     drawPlan();
     if (!plan.rooms.length) say("لم أجد غرفاً مغلقة في الصورة. اضغط «رسم غرفة» وحددها بنفسك.");
+  }
+  // Doors are nearly always about 90 cm wide, which gives a first guess of the scale.
+  function guessScale() {
+    const field = $("scale-cm"), room = state.plan.rooms.find((item) => item.id === $("scale-room").value);
+    const doors = state.plan.rooms.flatMap((item) => item.lines || []).filter((line) => line.kind === "door").map((line) => Math.hypot(line.end.x - line.start.x, line.end.y - line.start.y)).sort((a, b) => a - b);
+    $("scale-hint").hidden = Boolean(field.dataset.typed) || !doors.length;
+    if (field.dataset.typed || !doors.length || !room) return;
+    const box = bounds(room.polygon), pixels = $("scale-side").value === "width" ? box.X - box.x : box.Y - box.y;
+    field.value = (pixels * 0.9 / doors[doors.length >> 1]).toFixed(2);
+  }
+  function detectedEditor(room) {
+    if (!room.lines?.length) return null;
+    return el("div", { class: "detected" }, el("p", { class: "hint" }, "أبواب ونوافذ قرأها التطبيق من الصورة. راجعها:"), ...room.lines.map((line, index) => el("div", {},
+      el("b", { class: "n" }, String.fromCharCode(65 + index)),
+      el("select", { "aria-label": `نوع الفتحة ${index + 1}`, onchange: (event) => { line.kind = event.target.value; drawPlan(); } },
+        ...[["door", "باب"], ["window", "نافذة"]].map(([id, text]) => el("option", { value: id, selected: id === line.kind }, text))),
+      el("button", { type: "button", class: "quiet", onclick: () => { room.lines.splice(index, 1); drawPlan(); } }, "حذف"))));
   }
   function drawPlan() {
     const plan = state.plan, unit = Math.max(plan.width, plan.height) / 100;
@@ -188,6 +208,11 @@
       const box = bounds(room.polygon);
       canvas.append(svg("polygon", { points: room.polygon.map((p) => `${p.x},${p.y}`).join(" "), "stroke-width": unit * 0.5 }),
         svg("text", { x: (box.x + box.X) / 2, y: (box.y + box.Y) / 2, "font-size": unit * 5, "stroke-width": unit }, index + 1));
+      (room.lines || []).forEach((line, number) => {
+        const x = (line.start.x + line.end.x) / 2, y = (line.start.y + line.end.y) / 2, far = Math.hypot((box.x + box.X) / 2 - x, (box.y + box.Y) / 2 - y) || 1;
+        canvas.append(svg("line", { class: line.kind, x1: line.start.x, y1: line.start.y, x2: line.end.x, y2: line.end.y, "stroke-width": unit * 1.3 }),
+          svg("text", { x: x + ((box.x + box.X) / 2 - x) / far * unit * 4, y: y + ((box.y + box.Y) / 2 - y) / far * unit * 4 + unit, "font-size": unit * 3, "stroke-width": unit * 0.6 }, String.fromCharCode(65 + number)));
+      });
     });
     $("plan-canvas").replaceChildren(canvas);
     enableDrawing(canvas);
@@ -195,11 +220,12 @@
     $("scale-room").replaceChildren(...plan.rooms.map((room, index) => el("option", { value: room.id }, `غرفة ${index + 1}`)));
     if (plan.rooms.some((room) => room.id === previous)) $("scale-room").value = previous;
     $("plan-scale").hidden = !plan.rooms.length;
+    guessScale();
     $("plan-rooms").replaceChildren(...plan.rooms.map((room, index) => el("div", { class: "room" },
       el("div", { class: "head" }, el("h3", {}, `غرفة ${index + 1}`),
         el("button", { type: "button", class: "quiet", onclick: () => { plan.rooms.splice(index, 1); drawPlan(); } }, "حذف الغرفة")),
       choice("النوع", room.type, roomTypes(), (value) => { room.type = value; }),
-      openingsEditor(room, drawPlan))));
+      detectedEditor(room), openingsEditor(room, drawPlan))));
   }
   function enableDrawing(canvas) {
     let start = null, draft = null;
@@ -263,9 +289,14 @@
     loadEngine().then(() => {
       if (!host.isConnected) return;
       closeScene(key);
-      viewers.set(key, window.StudioViewer.show(host, { ...options, loadModel, palette: styleOf(state.result?.style) }));
+      viewers.set(key, window.StudioViewer.show(host, { ...options, loadModel, palette: roomPalette() }));
     }).catch(() => host.replaceChildren(fallback()));
     return host;
+  }
+  // Pieces without a product take the tones the real ones were matched to.
+  function roomPalette() {
+    const result = state.result, style = styleOf(result?.style);
+    return { ...style, wood: result?.wood_tone || style.wood, textile: result?.textile_tone || style.textile };
   }
   const MODEL_ORIGIN = {
     photo_ai: "مجسم ولّده الذكاء المحلي من صورة واحدة. الجهات غير الظاهرة في الصورة تخمين.",
@@ -381,7 +412,9 @@
     const parts = [];
     if (product.price_text) parts.push(shopPrice(product.price_text));
     else if (product.price_max_usd !== null) parts.push(product.price_min_usd !== null && product.price_min_usd < product.price_max_usd ? `${money(product.price_min_usd)} إلى ${money(product.price_max_usd)}` : money(product.price_max_usd));
-    if (product.width_cm) parts.push(`${ltr(`${product.width_cm}×${product.depth_cm}`)} سم`);
+    if (product.size_source === "usual_for_type") parts.push(product.category === "plant" ? `ارتفاع ${ltr(product.height_cm)} سم تقريباً` : "المتجر لا يذكر المقاس، فاستُخدم المقاس المعتاد. أكّده قبل الشراء");
+    else if (product.category === "wall_art") parts.push(`${ltr(`${product.width_cm}×${product.height_cm}`)} سم`);
+    else if (product.width_cm) parts.push(`${ltr(`${product.width_cm}×${product.depth_cm}`)} سم`);
     if (product.source === "shopify_catalog" && product.price_max_usd === null && !product.price_text) parts.push("السعر الحالي غير متاح");
     if (product.minimum_order) parts.push(`أقل طلب ${product.minimum_order}`);
     return parts.join("، ");
@@ -441,7 +474,7 @@
     if (!state.plan?.rooms.length) throw new Error("ارفع صورة المخطط وحدد غرفة واحدة على الأقل.");
     if (!$("scale-cm").value) { $("scale-cm").focus(); throw new Error("اكتب الطول الحقيقي لضلع واحد حتى تُحسب بقية القياسات."); }
     request.plan = {
-      rooms: state.plan.rooms.map((room) => ({ id: room.id, room_type: room.type, polygon: room.polygon, openings: openingsOut(room) })),
+      rooms: state.plan.rooms.map((room) => ({ id: room.id, room_type: room.type, polygon: room.polygon, openings: openingsOut(room), lines: room.lines || [] })),
       scale: { room_id: $("scale-room").value, side: $("scale-side").value, real_cm: cm($("scale-cm").value) },
     };
     return request;
@@ -468,7 +501,7 @@
     } catch (error) { say(`${error.message} صُممت الغرف بما هو محفوظ.`); }
   }
   async function runDesign() {
-    const request = { ...designRequest(), style: state.style };
+    const request = { ...designRequest(), style: state.style, layouts: state.layouts, decor: $("decor").checked };
     state.result = { ...await api(`${API}/design`, { method: "POST", json: request }), style: state.style };
     state.photos = {};
     drawResult();
@@ -518,6 +551,12 @@
   const pointList = (points) => points.map((p) => `${p.x},${p.y}`).join(" ");
   const kindClass = (item) => `piece ${item.product ? "real" : "open"}`;
 
+  // The number of a small piece stands beside it, towards the middle of the room.
+  function numberSpot({ center, width_cm, depth_cm }, box) {
+    if (Math.min(width_cm, depth_cm) >= 30) return center;
+    const x = (box.x + box.X) / 2 - center.x, y = (box.y + box.Y) / 2 - center.y, far = Math.hypot(x, y) || 1;
+    return { x: center.x + x / far * 28, y: center.y + y / far * 28 };
+  }
   function topView(room) {
     const box = bounds(room.polygon), pad = 45, unit = Math.max(box.X - box.x, box.Y - box.y) / 100;
     const root = svg("svg", { viewBox: `${box.x - pad} ${box.y - pad} ${box.X - box.x + 2 * pad} ${box.Y - box.y + 2 * pad}`, role: "img", "aria-label": `مسقط ${room.name}` });
@@ -533,11 +572,18 @@
       root.append(svg("line", { class: "door", ...line, "stroke-width": 11 }),
         svg("path", { class: "swing", d: `M${a.x} ${a.y}L${tip.x} ${tip.y}A${width} ${width} 0 0 ${sweep} ${b.x} ${b.y}`, "stroke-width": 1.5 }));
     }
-    for (const item of room.items) {
+    const order = { floor: 0, solid: 1, wall: 2 };
+    for (const item of [...room.items].sort((a, b) => order[a.layer] - order[b.layer])) {
       const points = corners(item);
+      if (item.layer === "floor") {
+        root.append(svg("polygon", { class: `${kindClass(item)} rug`, points: pointList(points), "stroke-width": 1.5 }),
+          svg("text", { class: "num", x: points[2].x + (item.center.x - points[2].x) * 0.12, y: points[2].y + (item.center.y - points[2].y) * 0.16, "font-size": Math.max(unit * 3.4, 13) }, item.number));
+        continue;
+      }
+      if (item.layer === "wall") { root.append(svg("polygon", { class: "art", points: pointList(points) })); continue; }
       root.append(svg("polygon", { class: kindClass(item), points: pointList(points), "stroke-width": 1.8 }),
         svg("line", { class: "back", x1: points[0].x, y1: points[0].y, x2: points[1].x, y2: points[1].y, "stroke-width": 5 }),
-        svg("text", { class: "num", x: item.center.x, y: item.center.y, "font-size": Math.max(unit * 4, 15) }, item.number));
+        svg("text", { class: "num", ...numberSpot(item, box), "font-size": Math.max(unit * 4, 15) }, item.number));
     }
     root.append(svg("text", { class: "dim", x: (box.x + box.X) / 2, y: box.y - 20, "font-size": Math.max(unit * 3.6, 14) }, `${(room.width_cm / 100).toFixed(2)} م`),
       svg("text", { class: "dim", x: box.x - 20, y: (box.y + box.Y) / 2, "font-size": Math.max(unit * 3.6, 14), transform: `rotate(-90 ${box.x - 20} ${(box.y + box.Y) / 2})` }, `${(room.length_cm / 100).toFixed(2)} م`));
@@ -551,7 +597,7 @@
     root.append(svg("polygon", { class: "floor", points: pointList(flat), "stroke-width": 5 }));
     const seen = [...flat];
     // Painter's order: the piece nearest the viewer is drawn last.
-    for (const item of [...room.items].sort((a, b) => a.center.x + a.center.y - b.center.x - b.center.y)) {
+    for (const item of room.items.filter((piece) => piece.layer === "solid").sort((a, b) => a.center.x + a.center.y - b.center.x - b.center.y)) {
       const base = corners(item), low = base.map((p) => project(p)), high = base.map((p) => project(p, item.height_cm));
       seen.push(...high);
       const centre = project(item.center);
@@ -588,15 +634,20 @@
       const view = state.view[room.id] || "volume";
       const pick = (name, label) => el("button", { type: "button", "aria-pressed": String(view === name), onclick: () => { state.view[room.id] = name; drawResult(); } }, label);
       return el("div", { class: "result-room" },
-        el("div", { class: "head" }, el("h3", {}, `${room.name} (${room.area_m2} م²)`), el("div", { class: "view" }, pick("top", "مسقط"), pick("volume", "ثلاثي الأبعاد"))),
+        el("div", { class: "head" }, el("h3", {}, `${room.name} (${room.area_m2} م²)`), el("div", { class: "view" },
+          room.layout_count > 1 && el("button", { type: "button", onclick: (event) => { state.layouts[room.id] = (room.layout + 1) % room.layout_count; busy(event.target, runDesign); } }, `توزيع آخر (${room.layout + 1} من ${room.layout_count})`) || "", pick("top", "مسقط"), pick("volume", "ثلاثي الأبعاد"))),
         view === "top" ? el("div", { class: "drawing-box" }, topView(room))
           : scene(`room-${room.id}`, { room, items: room.items, label: `${room.name} بثلاثة أبعاد` }, () => volumeView(room)),
-        view === "volume" && el("p", { class: "hint" }, "حرّك الغرفة بإصبعك وقرّبها بإصبعين. الأشكال مبسطة: مقاسها من المنتج ولونها من صورته، وليست نسخة منه.") || null,
+        view === "volume" && el("p", { class: "hint" }, "حرّك الغرفة بإصبعك وقرّبها بإصبعين. الأشكال مبسطة: مقاسها من المنتج ولونها من صورته، وليست نسخة منه. الستائر والتلفاز للعرض فقط.") || null,
         view === "volume" && photoPanel(room) || state.photos[room.id]?.url && photoPanel(room) || null,
         ...room.notes.map((note) => el("p", { class: "note" }, note)),
         el("ul", { class: "items" }, ...room.items.map((item) => itemRow(room, item))));
     });
-    const parts = [el("div", { class: "key" }, el("span", {}, el("i", { class: "real" }), "منتج حقيقي"), el("span", {}, el("i", { class: "open" }), "مقاس مقترح بلا منتج")),
+    const parts = [el("p", { class: "tones" }, "ألوان هذا التصميم", ...[["الخشب", result.wood_tone], ["الأقمشة", result.textile_tone]].filter(([, color]) => color).map(([label, color]) => {
+      const dot = svg("svg", { viewBox: "0 0 10 10", "aria-hidden": "true" });
+      dot.append(svg("circle", { cx: 5, cy: 5, r: 4.5, fill: color }));
+      return el("span", {}, dot, label);
+    })), el("div", { class: "key" }, el("span", {}, el("i", { class: "real" }), "منتج حقيقي"), el("span", {}, el("i", { class: "open" }), "مقاس مقترح بلا منتج")),
       ...result.notes.map((note) => el("p", { class: "note" }, note)), ...rooms];
     if (result.purchase.length) {
       parts.push(el("h3", {}, "قائمة الشراء"), el("div", { class: "scroll" }, el("table", {},
@@ -663,6 +714,8 @@
   $("add-room").onclick = () => { addManual("bedroom", "4", "4"); drawManual(); };
   $("draw-room").onclick = () => setDrawing($("draw-room").getAttribute("aria-pressed") !== "true");
   $("plan-file").onchange = (event) => { const file = event.target.files[0]; if (file) busy(event.target, () => readPlan(file)); };
+  $("scale-room").onchange = $("scale-side").onchange = guessScale;
+  $("scale-cm").oninput = (event) => { event.target.dataset.typed = "1"; $("scale-hint").hidden = true; };
   $("product-category").onchange = sizeHint;
   $("access-form").onsubmit = (event) => {
     event.preventDefault();
@@ -678,7 +731,7 @@
   };
   function neededCategories() {
     const types = new Set(currentRooms().map((room) => room.type));
-    const categories = [...new Set(state.options.room_types.filter((type) => types.has(type.id)).flatMap((type) => type.categories))];
+    const categories = [...new Set(state.options.room_types.filter((type) => types.has(type.id)).flatMap((type) => ($("decor").checked ? type.categories : type.core_categories)))];
     if (!categories.length) throw new Error("أضف غرفة أولاً.");
     return categories;
   }

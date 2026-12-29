@@ -48,6 +48,7 @@
           <label>الضلع <select id="scale-side"><option value="width">الأفقي في الصورة</option><option value="length">الرأسي في الصورة</option></select></label>
           <label>طوله الحقيقي (متر) <input id="scale-cm" type="number" inputmode="decimal" min="0.8" max="100" step="0.01"></label>
         </div>
+        <p id="scale-hint" class="hint" hidden>هذا الطول تقدير على أساس أن عرض الباب 90 سم. صححه بقياسك الحقيقي قبل الشراء.</p>
         <div id="plan-rooms"></div>
       </div>
     </div>
@@ -124,6 +125,7 @@
     <h2 id="design-title">التصميم</h2>
     <div id="styles" role="group" aria-label="طراز التصميم"></div>
     <label class="check" id="auto-line" hidden><input id="auto" type="checkbox" checked> ابحث تلقائياً عن منتجات حقيقية لكل قطعة</label>
+    <label class="check"><input id="decor" type="checkbox" checked> أكمل الغرف بالسجاد والإضاءة واللوحات والنباتات</label>
     <div class="row">
       <label>الميزانية ($، اختياري) <input id="budget" type="number" inputmode="decimal" min="1"></label>
       <button type="button" id="design" class="primary big">صمّم الأثاث</button>
