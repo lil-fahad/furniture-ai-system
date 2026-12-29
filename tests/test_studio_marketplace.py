@@ -304,7 +304,8 @@ def test_local_model_picks_which_listings_are_fetched() -> None:
     def transport(params: dict[str, str], key: str) -> dict[str, Any]:
         if params["engine"] == "alibaba_search":
             assert params["q"] == "beige sofa"
-            return {"organic_results": [{"product_id": other, "title": "leg"}, {"product_id": wanted}]}
+            rows = [{"product_id": other, "title": "leg"}, {"product_id": wanted}]
+            return {"organic_results": rows}
         details.append(params["product_id"])
         return detail(params["product_id"])
 
