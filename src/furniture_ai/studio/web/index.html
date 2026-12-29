@@ -55,6 +55,16 @@
 
   <section aria-labelledby="products-title">
     <h2 id="products-title">منتجات Alibaba</h2>
+    <details id="alibaba" hidden>
+      <summary id="alibaba-title">ربط حساب Alibaba</summary>
+      <p class="hint" id="alibaba-hint"></p>
+      <button type="button" id="alibaba-connect" class="primary">تسجيل الدخول في Alibaba والموافقة</button>
+      <form id="alibaba-finish">
+        <label>إن لم ترجع إلى التطبيق تلقائياً، الصق رابط الصفحة التي وصلت إليها <input id="alibaba-address" dir="ltr" required maxlength="4000" autocomplete="off"></label>
+        <button>إكمال الربط</button>
+      </form>
+      <button type="button" id="alibaba-disconnect" class="quiet">فصل الحساب</button>
+    </details>
     <form id="assistant-form" hidden>
       <label>صف ما تريده <textarea id="wish" required minlength="2" maxlength="500" rows="2" placeholder="كنبة بيج مودرن وطاولات خشب فاتح"></textarea></label>
       <div class="row">
@@ -71,7 +81,7 @@
         <label>أعلى سعر للقطعة ($) <input id="fetch-price" type="number" inputmode="decimal" min="1"></label>
       </div>
       <button type="button" id="fetch" class="primary">جلب منتجات لغرفي</button>
-      <p class="hint">يستخدم البحث رصيد خدمة SearchApi: حتى 4 طلبات لكل نوع قطعة.</p>
+      <p class="hint" id="fetch-hint"></p>
     </div>
     <p id="fetch-off" class="hint" hidden>البحث التلقائي غير مفعّل على هذا الخادم. يمكنك إضافة منتجات بروابطها.</p>
     <div id="products"></div>

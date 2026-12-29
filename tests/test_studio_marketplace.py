@@ -15,6 +15,14 @@ from PIL import Image
 
 from furniture_ai.api_entry import app
 from furniture_ai.studio import api as studio_api
+from furniture_ai.studio.alibaba_api import (
+    AlibabaAccount,
+    AlibabaClient,
+    AlibabaSettings,
+    code_from_address,
+    get_alibaba_settings,
+    sign,
+)
 from furniture_ai.studio.contracts import SizeSource
 from furniture_ai.studio.local_ai import (
     LocalAI,
@@ -418,3 +426,164 @@ def test_assistant_without_a_search_key_returns_links(monkeypatch: pytest.Monkey
         app.dependency_overrides.clear()
     assert result["fetched"] is False and result["products"] == []
     assert result["searches"][0]["url"].startswith("https://www.alibaba.com/")
+
+
+def alibaba_settings() -> AlibabaSettings:
+    return AlibabaSettings(
+        alibaba_app_key="500100",
+        alibaba_app_secret="helloworld",
+        alibaba_callback_url="https://home.example/studio/alibaba/callback",
+        _env_file=None,
+    )
+
+
+class FakeAlibaba:
+    """Answers in the shapes of the example responses in Alibaba's API reference."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, str]]] = []
+        self.codes: dict[str, str] = {}
+        self.expires_in = "864000"
+
+    def __call__(self, path: str, params: dict[str, str]) -> dict[str, Any]:
+        self.calls.append((path, params))
+        unsigned = {key: value for key, value in params.items() if key != "sign"}
+        assert params["sign"] == sign("helloworld", path, unsigned)
+        if path in self.codes:
+            return {"code": self.codes[path], "message": "refused"}
+        return {"code": "0", **getattr(self, path.rsplit("/", 1)[1])()}
+
+    def create(self) -> dict[str, Any]:
+        return {
+            "access_token": "token-1", "refresh_token": "refresh-1",
+            "expires_in": self.expires_in, "refresh_expires_in": "5184000",
+        }
+
+    def refresh(self) -> dict[str, Any]:
+        return {"access_token": "token-2", "refresh_token": "refresh-2", "expires_in": "864000"}
+
+    def search(self) -> dict[str, Any]:
+        rows = [
+            {"product_id": "1601261155501", "title": "Dear sofa", "price": "900-950"},
+            {"product_id": "1601261155503", "title": "Fabric sofa", "price": "99"},
+        ]
+        return {"result": {"code": "200", "data": {"products": rows}}}
+
+    def description(self) -> dict[str, Any]:
+        return {"result": {"result_code": "200", "result_data": alibaba_product()}}
+
+    def keyattributes(self) -> dict[str, Any]:
+        size = {"name": "Size", "values": [{"value": "220*95*85cm"}]}
+        groups = [{"type": "Key attributes", "attributes": [size]}]
+        return {"result": {"result_code": "200", "result_data": {"attributes": groups}}}
+
+
+def alibaba_product(**changes: Any) -> dict[str, Any]:
+    def sku(status: str, *prices: str) -> dict[str, Any]:
+        ladder = [
+            {"min_quantity": str(10**i), "max_quantity": "-1", "price": price, "currency": "USD"}
+            for i, price in enumerate(prices)
+        ]
+        return {"status": status, "unit": "Piece", "ladder_price": ladder}
+
+    return {
+        "product_id": "1601261155503", "title": "Fabric sofa", "status": "PRODUCT_ONLINE",
+        "detail_url": LINK, "main_image": "https://sc04.alicdn.com/kf/a.jpg", "images": [],
+        "min_order_quantity": "2", "currency": "USD", "supplier": "Example Co.",
+        "skus": [sku("NORMAL", "238", "199"), sku("NORMAL", "250"), sku("CLOSED", "999")],
+        **changes,
+    }
+
+
+def alibaba_account(tmp_path: Path, **product: Any) -> tuple[AlibabaAccount, FakeAlibaba]:
+    fake = FakeAlibaba()
+    fake.description = lambda: {  # type: ignore[method-assign, assignment]
+        "result": {"result_code": "200", "result_data": alibaba_product(**product)}
+    }
+    return AlibabaAccount(alibaba_settings(), tmp_path / "a.sqlite3", send=fake), fake
+
+
+def test_signature_matches_alibabas_documented_example() -> None:
+    params = {
+        "app_key": "12345678",
+        "code": "3_500102_JxZ05Ux3cnnSSUm6dCxYg6Q26",
+        "sign_method": "sha256",
+        "simplify": "true",
+        "timestamp": "1517820392000",
+    }
+    expected = "0B409A354C6FB222EE2C8095002ACDB2D30566151D1A2361AEE7D2627B9BCBEA"
+    assert sign("helloworld", "/auth/token/create", params) == expected
+
+
+def test_official_api_gives_price_size_and_link(tmp_path: Path) -> None:
+    account, fake = alibaba_account(tmp_path)
+    with pytest.raises(MarketplaceUnavailable):
+        AlibabaClient(account)
+    account.finish("code-1")
+    result = AlibabaClient(account).fetch(["sofa"], price_max_usd=300)
+    (product,) = result.products
+    assert product.source == "alibaba_api"
+    # The closed variant is ignored, and the dearest small-order price is the estimate.
+    assert (product.price_min_usd, product.price_max_usd, product.minimum_order) == (199, 250, 2)
+    assert (product.width_cm, product.depth_cm, product.height_cm) == (220, 95, 85)
+    request = json.loads(fake.calls[1][1]["param0"])
+    assert request["shipToCountry"] == "SA" and request["currency"] == "USD"
+    assert fake.calls[1][1]["access_token"] == "token-1"
+
+
+def test_official_api_never_guesses(tmp_path: Path) -> None:
+    account, fake = alibaba_account(tmp_path, skus=[], currency="CNY")
+    fake.codes["/eco/buyer/product/keyattributes"] = "InsufficientPermission"
+    account.finish("code-1")
+    (product,) = AlibabaClient(account).fetch(["sofa"]).products
+    assert product.price_max_usd is None and product.width_cm is None
+
+    fake.codes = {"/eco/buyer/product/search": "InsufficientPermission"}
+    with pytest.raises(MarketplaceUnavailable, match="permission"):
+        AlibabaClient(account).fetch(["sofa"])
+    offline, _ = alibaba_account(tmp_path, status="PRODUCT_OFFLINE")
+    assert AlibabaClient(offline).fetch(["sofa"]).products == []
+
+
+def test_token_is_renewed_before_it_expires(tmp_path: Path) -> None:
+    account, fake = alibaba_account(tmp_path)
+    fake.expires_in = "60"
+    account.finish("code-1")
+    assert account.token() == "token-2"
+    assert account.token() == "token-2"
+    assert [path for path, _ in fake.calls].count("/auth/token/refresh") == 1
+    account.disconnect()
+    assert not account.connected
+
+
+def test_connecting_needs_the_state_this_server_issued(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeAlibaba()
+    monkeypatch.setitem(AlibabaAccount.__init__.__kwdefaults__, "send", fake)
+    app.dependency_overrides[get_alibaba_settings] = alibaba_settings
+    try:
+        with TestClient(app, follow_redirects=False) as client:
+            url = client.post(f"{API}/alibaba/connect").json()["url"]
+            assert url.startswith("https://openapi-auth.alibaba.com/oauth/authorize?")
+            assert "helloworld" not in url
+            state = url.rsplit("state=", 1)[1]
+            callback = "/studio/alibaba/callback"
+            forged = client.get(callback, params={"code": "code-1", "state": "forged"})
+            assert forged.status_code == 400 and not fake.calls
+            genuine = {"code": "code-1", "state": state}
+            assert client.get(callback, params=genuine).status_code == 303
+            assert client.get(callback, params=genuine).status_code == 400
+            options = client.get(f"{API}/options").json()
+            assert options["alibaba_connected"] and options["marketplace_configured"]
+            assert client.delete(f"{API}/alibaba/connect").status_code == 204
+            assert not client.get(f"{API}/options").json()["alibaba_connected"]
+            pasted = {"address": f"https://home.example{callback}?code=code-2&state=x"}
+            assert client.post(f"{API}/alibaba/connect/finish", json=pasted).status_code == 204
+            assert client.get(f"{API}/options").json()["alibaba_connected"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_pasted_address_must_hold_a_code() -> None:
+    assert code_from_address(" 3_500102_Jx ") == "3_500102_Jx"
+    with pytest.raises(ValueError, match="authorization code"):
+        code_from_address("https://home.example/studio/alibaba/callback?error=denied")

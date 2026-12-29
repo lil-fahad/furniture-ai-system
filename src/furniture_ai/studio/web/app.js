@@ -39,6 +39,10 @@
   }
 
   const ERRORS = [
+    [/authorization has ended|Alibaba is not connected/, "انتهى تفويض حساب Alibaba. افتح «ربط حساب Alibaba» واربطه من جديد."],
+    [/buyer API permission/, "لم تمنح Alibaba تطبيقك صلاحية واجهة المشتري بعد. اطلبها من لوحة التطبيقات لديهم."],
+    [/app key or secret/, "رفضت Alibaba مفتاح التطبيق أو رمزه السري. راجع ALIBABA_APP_KEY وALIBABA_APP_SECRET على الخادم."],
+    [/authorization code|access token/, "الرابط لا يحتوي رمز تفويض صالحاً. ابدأ الربط من جديد والصق الرابط خلال دقائق."],
     [/local model/, "نموذج الذكاء المحلي لا يستجيب. تأكد أنه يعمل على الخادم ثم حاول مرة أخرى."],
     [/larger than 40 MB/, "ملف المجسم أكبر من 40 ميجابايت."],
     [/refer to other files/, "ملف المجسم ناقص لأنه يعتمد على ملفات أخرى. اطلب من المورد ملف GLB واحداً مكتملاً."],
@@ -341,6 +345,7 @@
     const day = ltr(product.retrieved_at.slice(0, 10));
     if (product.source === "user_link") return `أضفته برابطه وراجعت بياناته في ${day}`;
     const size = product.size_source === "user_entered" ? "، والمقاس أدخلته أنت" : "";
+    if (product.source === "alibaba_api") return `من واجهة Alibaba الرسمية في ${day}${size}`;
     return `من Alibaba عبر SearchApi في ${day}${size}`;
   }
   const link = (product) => el("a", { href: product.url, target: "_blank", rel: "noopener noreferrer", dir: "auto" }, product.title);
@@ -519,8 +524,18 @@
     $("assistant-form").hidden = !assistant;
     $("assistant-off").hidden = assistant;
     $("reader").hidden = !assistant;
+    const connected = state.options.alibaba_connected;
+    const cost = connected ? "البحث من واجهة Alibaba الرسمية." : "يستخدم رصيد خدمة SearchApi: حتى 4 طلبات لكل نوع قطعة.";
+    $("fetch-hint").textContent = cost;
+    $("alibaba").hidden = !state.options.alibaba_app_configured;
+    $("alibaba").open = !connected;
+    $("alibaba-title").textContent = connected ? "حساب Alibaba مربوط" : "ربط حساب Alibaba";
+    $("alibaba-hint").textContent = connected ? "يبحث التطبيق الآن في Alibaba بحسابك." : "تدخل كلمة المرور في موقع Alibaba نفسه، ولا يراها هذا التطبيق.";
+    $("alibaba-connect").hidden = connected;
+    $("alibaba-finish").hidden = connected;
+    $("alibaba-disconnect").hidden = !connected;
     $("assistant-hint").textContent = automatic
-      ? "يكتب الذكاء عبارات البحث ويختار الأنسب من النتائج. يستخدم رصيد خدمة SearchApi: حتى 4 طلبات لكل نوع قطعة."
+      ? `يكتب الذكاء عبارات البحث ويختار الأنسب من النتائج. ${cost}`
       : "يكتب الذكاء عبارات البحث لكل قطعة في غرفك. افتح ما يعجبك في Alibaba، ثم أضفه من «إضافة منتج برابطه».";
     $("product-category").replaceChildren(el("option", { value: "" }, "اختر النوع"), ...state.options.categories.map((item) => el("option", { value: item.id }, item.label)));
     sizeHint();
@@ -554,6 +569,26 @@
     if (!categories.length) throw new Error("أضف غرفة أولاً.");
     return categories;
   }
+  $("alibaba-connect").onclick = (event) => {
+    // Opened now, because phones block windows opened after a network wait.
+    const tab = window.open("", "_blank");
+    busy(event.target, async () => {
+      try {
+        const { url } = await api(`${API}/alibaba/connect`, { method: "POST" });
+        if (tab) { tab.opener = null; tab.location = url; } else location.assign(url);
+      } catch (error) { tab?.close(); throw error; }
+    });
+  };
+  $("alibaba-finish").onsubmit = (event) => {
+    event.preventDefault();
+    busy(event.submitter, async () => {
+      await api(`${API}/alibaba/connect/finish`, { method: "POST", json: { address: $("alibaba-address").value } });
+      $("alibaba-address").value = "";
+      await start();
+      say("رُبط حساب Alibaba.", true);
+    });
+  };
+  $("alibaba-disconnect").onclick = (event) => busy(event.target, async () => { await api(`${API}/alibaba/connect`, { method: "DELETE" }); await start(); });
   $("assistant-form").onsubmit = (event) => {
     event.preventDefault();
     busy(event.submitter, async () => {

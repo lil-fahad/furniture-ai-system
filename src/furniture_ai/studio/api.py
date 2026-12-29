@@ -14,7 +14,16 @@ from furniture_ai.config import Settings, get_settings
 from furniture_ai.contracts import FloorPlanAnalysis
 from furniture_ai.image_io import ImageValidationError, load_validated_image
 from furniture_ai.security import require_service_key
+from furniture_ai.studio.alibaba_api import (
+    AlibabaAccount,
+    AlibabaClient,
+    AlibabaSettings,
+    code_from_address,
+    get_alibaba_settings,
+)
 from furniture_ai.studio.contracts import (
+    AlibabaConnectFinish,
+    AlibabaConnection,
     AssistantSearchRequest,
     AssistantSearchResult,
     ListingDraft,
@@ -91,6 +100,34 @@ def home() -> RedirectResponse:
     return RedirectResponse("/studio/")
 
 
+def get_alibaba_account(
+    settings: Annotated[Settings, Depends(get_settings)],
+    alibaba: Annotated[AlibabaSettings, Depends(get_alibaba_settings)],
+) -> AlibabaAccount:
+    return AlibabaAccount(alibaba, settings.database_path)
+
+
+Account = Annotated[AlibabaAccount, Depends(get_alibaba_account)]
+
+
+# Alibaba sends the browser here, so there is no service key; the one-time state guards it.
+@web_router.get("/studio/alibaba/callback")
+def alibaba_callback(account: Account, code: str = "", state: str = "") -> Response:
+    problem = "انسخ رابط هذه الصفحة كاملاً من شريط العنوان، ثم الصقه في خانة ربط Alibaba في التطبيق."
+    if code and state and account.accepts(state):
+        try:
+            account.finish(code_from_address(code))
+            return RedirectResponse("/studio/", status_code=303)
+        except (ValueError, MarketplaceUnavailable, MarketplaceError):
+            problem = "رفضت Alibaba إكمال الربط. ارجع إلى التطبيق وابدأ الربط من جديد."
+    return Response(
+        problem,
+        status_code=400,
+        media_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
 @web_router.get("/studio/{name:path}")
 def web_file(name: str) -> Response:
     if name not in _WEB_FILES:
@@ -123,12 +160,15 @@ Photo3D = Annotated[Photo3DSettings, Depends(get_photo3d_settings)]
 
 @router.get("/options")
 def options(
-    marketplace: Marketplace, local_model: LocalModel, photo3d: Photo3D
+    marketplace: Marketplace, local_model: LocalModel, photo3d: Photo3D, account: Account
 ) -> dict[str, object]:
+    connected = account.connected
     return {
+        "alibaba_app_configured": account.settings.configured,
+        "alibaba_connected": connected,
         "local_ai_configured": local_model.configured,
         "photo3d_configured": photo3d.configured,
-        "marketplace_configured": marketplace.configured,
+        "marketplace_configured": connected or marketplace.configured,
         "room_types": [
             {
                 "id": key,
@@ -222,12 +262,45 @@ def _save_fetched(products: list[StudioProduct], store: ProductStore) -> list[St
     return kept
 
 
+def _catalog(account: AlibabaAccount, marketplace: MarketplaceSettings) -> MarketplaceClient:
+    """Alibaba's own API when connected, otherwise SearchApi."""
+    return AlibabaClient(account) if account.connected else MarketplaceClient(marketplace)
+
+
+@router.post("/alibaba/connect", response_model=AlibabaConnection)
+def connect_alibaba(account: Account) -> AlibabaConnection:
+    try:
+        return AlibabaConnection(url=account.start())
+    except MarketplaceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/alibaba/connect/finish", status_code=204)
+def finish_alibaba(request: AlibabaConnectFinish, account: Account) -> Response:
+    """For servers Alibaba cannot send the browser back to: the person pastes the address."""
+    try:
+        account.finish(code_from_address(request.address))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MarketplaceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except MarketplaceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return Response(status_code=204)
+
+
+@router.delete("/alibaba/connect", status_code=204)
+def disconnect_alibaba(account: Account) -> Response:
+    account.disconnect()
+    return Response(status_code=204)
+
+
 @router.post("/products/fetch", response_model=ProductFetchResult)
 def fetch_products(
-    request: ProductFetchRequest, store: Store, marketplace: Marketplace
+    request: ProductFetchRequest, store: Store, marketplace: Marketplace, account: Account
 ) -> ProductFetchResult:
     try:
-        result = MarketplaceClient(marketplace).fetch(
+        result = _catalog(account, marketplace).fetch(
             request.categories, style=request.style, price_max_usd=request.price_max_usd
         )
     except MarketplaceUnavailable as exc:
@@ -263,9 +336,9 @@ def assistant_search(
     store: Store,
     marketplace: Marketplace,
     local_model: LocalModel,
+    account: Account,
 ) -> AssistantSearchResult:
     """The local model writes the searches and, where allowed, picks the listings."""
-
 
     def pick(category: str, rows: list[dict[str, str]]) -> list[str]:
         try:
@@ -281,9 +354,9 @@ def assistant_search(
             SearchLink(category=key, query=query, url=search_page_url(key, query=query))
             for key, query in queries.items()
         ]
-        if not marketplace.configured:
+        if not (account.connected or marketplace.configured):
             return AssistantSearchResult(searches=searches, fetched=False)
-        result = MarketplaceClient(marketplace).fetch(
+        result = _catalog(account, marketplace).fetch(
             request.categories,
             queries=queries,
             price_max_usd=request.price_max_usd,

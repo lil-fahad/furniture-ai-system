@@ -122,6 +122,7 @@ def alibaba_product_id(url: str) -> str:
 
 class ProductSource(StrEnum):
     MARKETPLACE_API = "marketplace_api"
+    ALIBABA_API = "alibaba_api"
     USER_LINK = "user_link"
 
 
@@ -242,6 +243,15 @@ class AssistantSearchResult(_Strict):
     fetched: bool
     products: list[StudioProduct] = Field(default_factory=list)
     without_result: list[str] = Field(default_factory=list)
+
+
+class AlibabaConnection(_Strict):
+    # Where the buyer signs in to Alibaba and approves the app.
+    url: str
+
+
+class AlibabaConnectFinish(_Strict):
+    address: str = Field(min_length=4, max_length=4000)
 
 
 class ListingReadRequest(_Strict):

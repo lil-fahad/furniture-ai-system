@@ -1,9 +1,9 @@
 """Live Alibaba listings through SearchApi, a paid third-party search service.
 
 Alibaba's terms do not allow robots to collect listings without its written
-permission, so this app never crawls the site itself. Alibaba's Open Platform only
-exposes catalogues to approved applications. Without a key this module does nothing:
-it never returns sample or generated products.
+permission, so this app never crawls the site itself. ``alibaba_api`` uses Alibaba's
+own API instead, for owners whose application Alibaba has approved. Without
+a key this module does nothing: it never returns sample or generated products.
 """
 
 from __future__ import annotations
