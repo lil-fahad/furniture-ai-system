@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import subprocess
 import sys
+import time
 import urllib.request
 import venv
 from pathlib import Path
+from urllib.error import HTTPError
 
 from furniture_ai.studio.photo3d import get_photo3d_settings
 
@@ -25,12 +27,22 @@ PACKAGES = (
 
 
 def download(url: str, target: Path) -> str:
-    digest = hashlib.sha256()
+    """Save a file and return its SHA-256. The hub sometimes asks callers to slow down."""
     part = target.with_suffix(".part")
-    with urllib.request.urlopen(url, timeout=60) as source, part.open("wb") as output:  # noqa: S310
-        while chunk := source.read(1 << 20):
-            digest.update(chunk)
-            output.write(chunk)
+    for wait in (15, 60, 120, None):
+        digest = hashlib.sha256()
+        try:
+            with urllib.request.urlopen(url, timeout=60) as source, part.open("wb") as output:  # noqa: S310
+                while chunk := source.read(1 << 20):
+                    digest.update(chunk)
+                    output.write(chunk)
+        except HTTPError as exc:
+            if exc.code != 429 or wait is None:
+                raise
+            print(f"The download server is busy; trying again in {wait} seconds")
+            time.sleep(wait)
+            continue
+        break
     part.replace(target)
     return digest.hexdigest()
 
