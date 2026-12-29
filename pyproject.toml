@@ -47,6 +47,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "furniture_ai.resources" = ["*.json"]
+"furniture_ai.studio" = ["web/*"]
 
 [tool.pytest.ini_options]
 addopts = "-q --disable-warnings"

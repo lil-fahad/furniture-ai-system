@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>مصمم أثاث المنزل</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <h1>مصمم أثاث المنزل</h1>
+  <p>من مخطط بيتك أو قياسات غرفك إلى توزيع أثاث بمقاسات صحيحة.</p>
+</header>
+<main>
+  <div id="message" role="status" aria-live="polite" hidden></div>
+
+  <section id="access" hidden>
+    <h2>مفتاح الدخول</h2>
+    <p>هذا الخادم محمي. أدخل مفتاح الخدمة للمتابعة.</p>
+    <form id="access-form" class="row">
+      <label class="grow">المفتاح <input id="access-key" type="password" autocomplete="off" required></label>
+      <button class="primary">دخول</button>
+    </form>
+  </section>
+
+  <section aria-labelledby="rooms-title">
+    <h2 id="rooms-title">الغرف</h2>
+    <div class="tabs" role="group" aria-label="طريقة إدخال الغرف">
+      <button type="button" id="mode-manual" aria-pressed="true">قياسات يدوية</button>
+      <button type="button" id="mode-plan" aria-pressed="false">صورة المخطط</button>
+    </div>
+
+    <div id="manual-pane">
+      <div id="manual-rooms"></div>
+      <button type="button" id="add-room">إضافة غرفة</button>
+    </div>
+
+    <div id="plan-pane" hidden>
+      <label class="file">اختر صورة المخطط (PNG أو JPG)
+        <input id="plan-file" type="file" accept="image/png,image/jpeg,image/webp">
+      </label>
+      <div id="plan-work" hidden>
+        <p class="hint">راجع الغرف المكتشفة. لإضافة غرفة ناقصة، اضغط «رسم غرفة» ثم اسحب فوقها.</p>
+        <div id="plan-canvas"></div>
+        <button type="button" id="draw-room" aria-pressed="false">رسم غرفة</button>
+        <div id="plan-scale" class="row">
+          <label>غرفة تعرف قياسها <select id="scale-room"></select></label>
+          <label>الضلع <select id="scale-side"><option value="width">الأفقي في الصورة</option><option value="length">الرأسي في الصورة</option></select></label>
+          <label>طوله الحقيقي (متر) <input id="scale-cm" type="number" inputmode="decimal" min="0.8" max="100" step="0.01"></label>
+        </div>
+        <div id="plan-rooms"></div>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="products-title">
+    <h2 id="products-title">منتجات Alibaba</h2>
+    <div id="fetch-pane" hidden>
+      <div class="row">
+        <label class="grow">الطراز (بالإنجليزية، اختياري) <input id="fetch-style" maxlength="60" placeholder="modern"></label>
+        <label>أعلى سعر للقطعة ($) <input id="fetch-price" type="number" inputmode="decimal" min="1"></label>
+      </div>
+      <button type="button" id="fetch" class="primary">جلب منتجات لغرفي</button>
+      <p class="hint">يستخدم البحث رصيد خدمة SearchApi: حتى 4 طلبات لكل نوع قطعة.</p>
+    </div>
+    <p id="fetch-off" class="hint" hidden>البحث التلقائي غير مفعّل على هذا الخادم. يمكنك إضافة منتجات بروابطها.</p>
+    <div id="products"></div>
+    <details id="add-product">
+      <summary>إضافة منتج برابطه</summary>
+      <form id="product-form">
+        <label>رابط المنتج في Alibaba <input name="url" type="url" dir="ltr" required placeholder="https://www.alibaba.com/product-detail/..."></label>
+        <label>اسم المنتج <input name="title" required minlength="2" maxlength="400"></label>
+        <div class="row">
+          <label>النوع <select name="category" id="product-category"></select></label>
+          <label>العرض (سم) <input name="width_cm" type="number" inputmode="decimal" min="1" step="0.1" required></label>
+          <label>العمق (سم) <input name="depth_cm" type="number" inputmode="decimal" min="1" step="0.1" required></label>
+          <label>الارتفاع (سم) <input name="height_cm" type="number" inputmode="decimal" min="1" step="0.1"></label>
+        </div>
+        <p class="hint" id="size-hint"></p>
+        <div class="row">
+          <label>السعر ($) <input name="price_usd" type="number" inputmode="decimal" min="0" step="0.01"></label>
+          <label>أقل كمية للطلب <input name="minimum_order" type="number" inputmode="numeric" min="1" step="1"></label>
+        </div>
+        <button class="primary">حفظ المنتج</button>
+      </form>
+    </details>
+  </section>
+
+  <section aria-labelledby="design-title">
+    <h2 id="design-title">التصميم</h2>
+    <div class="row">
+      <label>الميزانية ($، اختياري) <input id="budget" type="number" inputmode="decimal" min="1"></label>
+      <button type="button" id="design" class="primary big">صمّم الأثاث</button>
+    </div>
+    <div id="result"></div>
+  </section>
+
+  <section>
+    <details>
+      <summary>طلب موعد مع مصمم</summary>
+      <form id="booking-form">
+        <div class="row">
+          <label>الاسم <input name="customer_name" required minlength="2" maxlength="120" autocomplete="name"></label>
+          <label>الجوال أو البريد <input name="contact" required minlength="3" maxlength="200"></label>
+          <label>الموعد <input name="requested_at" type="datetime-local" required></label>
+        </div>
+        <label>ملاحظات <textarea name="notes" maxlength="2000" rows="2"></textarea></label>
+        <button>إرسال الطلب</button>
+      </form>
+    </details>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
