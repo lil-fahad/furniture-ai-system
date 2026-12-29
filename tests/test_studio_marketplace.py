@@ -1062,6 +1062,7 @@ def test_model_decoder_is_served_and_allowed() -> None:
     client = TestClient(app)
     page = client.get("/studio/draco_decoder.js")
     assert page.status_code == 200 and "Apache License" in page.text[:400]
+    assert client.get("/studio/photoreal.js").status_code == 200
     policy = page.headers["content-security-policy"]
     assert "https://cdn.shopify.com/3d/" in policy and "worker-src blob:" in policy
 

@@ -274,7 +274,7 @@
     return new Promise((done, failed) => document.head.append(el("script", { src, onload: done, onerror: () => failed(new Error("تعذر تحميل عارض المجسمات.")) })));
   }
   function loadEngine() {
-    engine ??= loadScript("three.bundle.js").then(() => loadScript("furniture.js")).then(() => loadScript("viewer.js")).catch((error) => { engine = null; throw error; });
+    engine ??= loadScript("three.bundle.js").then(() => loadScript("furniture.js")).then(() => loadScript("photoreal.js")).then(() => loadScript("viewer.js")).catch((error) => { engine = null; throw error; });
     return engine;
   }
   const shopModels = new Map();
@@ -401,13 +401,44 @@
       finish(response.ok ? { url: URL.createObjectURL(await response.blob()) } : null);
     }, 5000);
   }
+  async function takePhoto(room, progress) {
+    const viewer = viewers.get(`room-${room.id}`);
+    if (!viewer?.photoreal) throw new Error("افتح العرض ثلاثي الأبعاد أولاً.");
+    const photos = state.photos;
+    // Phones have little graphics memory, so they take a slightly smaller picture.
+    const small = Math.min(screen.width, screen.height) < 700;
+    let shot;
+    try {
+      shot = await viewer.photoreal({ width: small ? 960 : 1280, height: small ? 720 : 960, samples: small ? 140 : 220, onProgress: (share) => { progress.textContent = `جارٍ التصوير… ${Math.round(share * 100)}٪. أبقِ الصفحة مفتوحة.`; } });
+    } catch (error) {
+      throw new Error("تعذر تصوير الغرفة على هذا الجهاز. جرّب متصفحاً أحدث أو حاسوباً.");
+    }
+    photos[`real-${room.id}`] = { url: URL.createObjectURL(shot.blob), pieces: shot.pieces };
+    if (state.photos === photos) drawResult();
+  }
+  function colourReport(pieces) {
+    if (!pieces.length) return null;
+    const off = pieces.filter((piece) => !piece.matched);
+    return el("p", { class: "hint" }, `قيس لون ${pieces.length} منتجات مقابل صور المتجر: ${pieces.length - off.length} متطابقة`
+      + (off.length ? `، وبقي فرق إضاءة (ظل أو ضوء قوي) في: ${off.map((piece) => `${categoryLabel(piece.category)} (${ltr(piece.numbers.join("، "))})`).join("، ")}.` : "."));
+  }
   function photoPanel(room) {
+    const real = state.photos[`real-${room.id}`], progress = el("p", { class: "hint" });
+    const exact = el("div", {},
+      real ? el("img", { class: "photo", src: real.url, alt: `صورة واقعية: ${room.name}` }) : null,
+      real ? colourReport(real.pieces) : null,
+      el("button", { type: "button", onclick: (event) => busy(event.target, () => takePhoto(room, progress)) }, real ? "أعد التصوير" : "صوّر الغرفة (منتجاتها نفسها)"),
+      progress,
+      el("p", { class: "hint" }, "يتتبع جهازك الضوء داخل الغرفة على مجسمات المنتجات، دون أن يعيد أحد رسمها. قد يستغرق دقيقة أو أكثر."));
+    return el("div", {}, exact, drawingPanel(room));
+  }
+  function drawingPanel(room) {
     if (!state.options.room_photo_configured) return null;
     const photo = state.photos[room.id];
     if (photo?.url) return el("div", {}, el("img", { class: "photo", src: photo.url, alt: `صورة تخيلية: ${room.name}` }),
       el("p", { class: "hint" }, "صورة تخيلية رسمها نموذج FLUX.2 من العرض ثلاثي الأبعاد وصور المنتجات. قد تختلف التفاصيل عن المنتج الحقيقي."));
     if (photo?.running) return el("p", { class: "hint" }, "يرسم النموذج صورة الغرفة. يستغرق ذلك دقائق على خادم بلا بطاقة رسوميات.");
-    return el("button", { type: "button", onclick: (event) => busy(event.target, () => drawPhoto(room)) }, "ارسم صورة واقعية للغرفة");
+    return el("button", { type: "button", onclick: (event) => busy(event.target, () => drawPhoto(room)) }, "رسم بالذكاء الاصطناعي (قد يغيّر تفاصيل القطع)");
   }
 
   // --- products ----------------------------------------------------------
@@ -653,7 +684,7 @@
         view === "top" ? el("div", { class: "drawing-box" }, topView(room))
           : scene(`room-${room.id}`, { room, items: room.items, label: `${room.name} بثلاثة أبعاد` }, () => volumeView(room)),
         view === "volume" && el("p", { class: "hint" }, "حرّك الغرفة بإصبعك وقرّبها بإصبعين. القطعة المكتوب عليها «مجسم المنتج نفسه» تظهر كما نشرها المتجر، و«شكل تقريبي» يأخذ من المنتج مقاسه ولونه فقط. الستائر والتلفاز للعرض.") || null,
-        view === "volume" && photoPanel(room) || state.photos[room.id]?.url && photoPanel(room) || null,
+        view === "volume" && photoPanel(room) || (state.photos[room.id]?.url || state.photos[`real-${room.id}`]) && photoPanel(room) || null,
         ...room.notes.map((note) => el("p", { class: "note" }, note)),
         el("ul", { class: "items" }, ...room.items.map((item) => itemRow(room, item))));
     });

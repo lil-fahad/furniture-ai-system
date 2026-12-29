@@ -107,6 +107,12 @@ export LOCAL_AI_MODEL=qwen3.5:4b
 
 العنوان الافتراضي `http://127.0.0.1:11434/v1`، ويتغير بالمتغير `LOCAL_AI_URL`. يعمل أيضاً أي خادم يدعم صيغة OpenAI مع `json_schema`. على أربعة أنوية بلا بطاقة رسوميات استغرقت كتابة عبارات البحث نحو 10 ثوان، وقراءة صفحة منتج نحو 14 ثانية.
 
+## صورة واقعية بمنتجاتها نفسها
+
+زر «صوّر الغرفة» في العرض ثلاثي الأبعاد يتتبع الضوء داخل الغرفة على مجسمات المنتجات نفسها، فلا يعيد أي نموذج ذكاء رسمها: الشكل والنقش والمقاس هي ما نشره المتجر. يعمل على متصفح جهازك ولا يحتاج خادماً قوياً، ويستغرق دقيقة أو أكثر حسب بطاقة الرسوميات، ولم يُجرَّب على هاتف حقيقي بعد.
+
+بعد الرسم يقيس التطبيق لون كل منتج في الصورة مقابل صورة المتجر، ويعدّل لونه تعديلاً محدوداً (12٪ على الأكثر) ويعيد القياس، ثم يوازن بياض الصورة كلها. التعديل محدود عمداً: التصحيح الكامل صبغ قطعاً في الظل بلون ليس لها. ما يبقى فرقه بسبب الظل أو الضوء يُذكر تحت الصورة. اللوحات والنباتات لا تُقاس لأنها متعددة الألوان، والقطع التي ليس لها مجسم تظهر بشكلها التقريبي.
+
 ## المجسمات ثلاثية الأبعاد
 
 يعرض زر «ثلاثي الأبعاد» الغرفة كاملة. لكل منتج أحد أربعة أشكال، ومصدره مكتوب عنده:
@@ -170,4 +176,4 @@ ALIBABA_SHIP_TO=SA
 
 ## للمطورين: تحديث عارض ثلاثي الأبعاد
 
-`web/three.bundle.js` نسخة three.js 0.188.0 مجمّعة بـ esbuild 0.28.2 مع `GLTFLoader` و`DRACOLoader` و`OrbitControls` و`RoundedBoxGeometry` و`RoomEnvironment`، بالخيارات `--bundle --minify --format=iife --global-name=THREE --define:import.meta.url=document.baseURI`. وملف `web/draco_decoder.js` منسوخ من three.js (`libs/draco/gltf`) دون تعديل سوى نص الرخصة. ملف الدخول يصدّر الأسماء التي يستخدمها `web/viewer.js` و`web/furniture.js` فقط، ونص الرخصة في أول الملف.
+`web/three.bundle.js` نسخة three.js 0.188.0 مجمّعة بـ esbuild 0.28.2 مع `GLTFLoader` و`DRACOLoader` و`OrbitControls` و`RoundedBoxGeometry` و`RoomEnvironment`، ومع three-gpu-pathtracer 0.0.23 وthree-mesh-bvh 0.9 (رخصة MIT)، بالخيارات `--bundle --minify --format=iife --global-name=THREE --define:import.meta.url=document.baseURI`. وملف `web/draco_decoder.js` منسوخ من three.js (`libs/draco/gltf`) دون تعديل سوى نص الرخصة. ملف الدخول يصدّر الأسماء التي يستخدمها `web/viewer.js` و`web/furniture.js` فقط، ونص الرخصة في أول الملف.

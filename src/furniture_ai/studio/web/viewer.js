@@ -194,8 +194,13 @@ window.StudioViewer = (() => {
       let shape = window.StudioFurniture.build(item, palette);
       const replace = (next) => { place.remove(shape); shape = next; place.add(shape); render(); };
       place.add(shape);
+      place.userData.item = item;
       if (item.number) { const tag = numberTag(String(item.number)); tag.position.y = item.height_cm + (item.layer === "wall" ? 8 : 22); if (item.layer === "floor") tag.position.set(item.width_cm / 2 - 14, 12, item.depth_cm / 2 - 14); tags.push(tag); place.add(tag); }
-      if (item.category === "tv_stand" && room) place.add(window.StudioFurniture.television(item, palette));
+      if (item.category === "tv_stand" && room) {
+        const extra = window.StudioFurniture.television(item, palette);
+        extra.userData.item = null;
+        place.add(extra);
+      }
       scene.add(place);
       places.push({ place, item });
       if (item.layer === "solid" && item.height_cm > 135 && item.width_cm > 55) tall.push({ place, item });
@@ -206,7 +211,11 @@ window.StudioViewer = (() => {
           model.traverse((part) => { part.castShadow = part.receiveShadow = true; });
           if (item.category === "bed" && room) {
             const base = slats(model, item);
-            if (base !== null) place.add(window.StudioFurniture.mattress(item, base, palette));
+            if (base !== null) {
+              const extra = window.StudioFurniture.mattress(item, base, palette);
+              extra.userData.item = null;
+              place.add(extra);
+            }
           }
           replace(model);
         }).catch(() => { /* the simple shape stays */ }));
@@ -266,14 +275,13 @@ window.StudioViewer = (() => {
     };
     const watcher = new ResizeObserver(fit);
     watcher.observe(host);
-    // An eye-level picture from the corner that shows the most furniture.
-    async function photograph(width = 832, height = 624) {
-      await Promise.all(loading);
+    // An eye-level camera in the corner that shows the most furniture.
+    function viewpoint(width, height, inside = -15) {
       const lens = new T.PerspectiveCamera(62, width / height, 5, 20000);
       const centre = new T.Vector3(middle.x, 70, middle.z);
       const spots = room.polygon.map((p) => {
         const away = new T.Vector3(p.x - middle.x, 0, p.y - middle.z), far = away.length();
-        const at = centre.clone().addScaledVector(away.normalize(), far + 15).setY(165);
+        const at = centre.clone().addScaledVector(away.normalize(), far - inside).setY(165);
         lens.position.copy(at); lens.lookAt(centre); lens.updateMatrixWorld(true);
         let score = 0;
         for (const item of items) {
@@ -290,10 +298,34 @@ window.StudioViewer = (() => {
       });
       lens.position.copy(spots.reduce((best, spot) => (spot.score > best.score ? spot : best)).at);
       lens.lookAt(centre);
-      const before = renderer.getSize(new T.Vector2()), ratio = renderer.getPixelRatio();
-      // A plant or lamp right in front of the lens would hide the room behind it.
-      const near = places.filter(({ item }) => item.layer === "solid" && item.width_cm < 80 && Math.hypot(item.center.x - lens.position.x, item.center.y - lens.position.z) < 170);
+      return lens;
+    }
+    // A plant or lamp right in front of the lens would hide the room behind it.
+    const inTheWay = (lens) => places.filter(({ item }) => item.layer === "solid" && item.width_cm < 100 && Math.hypot(item.center.x - lens.position.x, item.center.y - lens.position.z) < 170);
+    // The photograph: light followed through the same models the view shows.
+    async function photoreal(options = {}) {
+      await Promise.all(loading);
+      const width = options.width || 1280, height = options.height || 960;
+      const lens = viewpoint(width, height, 30), near = inTheWay(lens);
+      tags.forEach((tag) => { tag.visible = false; });
+      seeThrough(null);
+      // Everything on the walls belongs in the picture, seen from inside the room.
+      hung.forEach(({ part }) => { part.visible = true; });
       near.forEach(({ place }) => { place.visible = false; });
+      try {
+        return await window.StudioPhoto.render({ ...options, source: scene, room, camera: lens, width, height });
+      } finally {
+        tags.forEach((tag) => { tag.visible = true; });
+        near.forEach(({ place }) => { place.visible = true; });
+        render();
+      }
+    }
+    // The plain 3D view from the same corner, as input for the optional AI drawing.
+    async function photograph(width = 832, height = 624) {
+      await Promise.all(loading);
+      const lens = viewpoint(width, height), near = inTheWay(lens);
+      near.forEach(({ place }) => { place.visible = false; });
+      const before = renderer.getSize(new T.Vector2()), ratio = renderer.getPixelRatio();
       tags.forEach((tag) => { tag.visible = false; });
       seeThrough(null); hideHung(lens.position);
       renderer.setPixelRatio(1); renderer.setSize(width, height, false); renderer.setClearColor("#f3efe8", 1);
@@ -307,6 +339,7 @@ window.StudioViewer = (() => {
     }
     const close = () => { closed = true; watcher.disconnect(); controls.dispose(); renderer.dispose(); renderer.forceContextLoss(); };
     close.photograph = photograph;
+    close.photoreal = photoreal;
     return close;
   }
   return { show };

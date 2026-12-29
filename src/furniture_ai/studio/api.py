@@ -120,6 +120,7 @@ _WEB_FILES = {
     "app.js": ("app.js", "text/javascript; charset=utf-8"),
     "three.bundle.js": ("three.bundle.js", "text/javascript; charset=utf-8"),
     "furniture.js": ("furniture.js", "text/javascript; charset=utf-8"),
+    "photoreal.js": ("photoreal.js", "text/javascript; charset=utf-8"),
     "viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
     "draco_decoder.js": ("draco_decoder.js", "text/javascript; charset=utf-8"),
     "styles.css": ("styles.css", "text/css; charset=utf-8"),
