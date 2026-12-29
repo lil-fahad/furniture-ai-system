@@ -23,6 +23,7 @@ from furniture_ai.geometry import room_polygon_from_coordinates
 from furniture_ai.studio.colors import difference, shared_tone
 from furniture_ai.studio.contracts import (
     ManualRoom,
+    ModelSource,
     PlanInput,
     PurchaseLine,
     SizeSource,
@@ -43,6 +44,7 @@ from furniture_ai.studio.programs import (
     SAR_PER_USD,
     STYLES,
     Slot,
+    serves,
 )
 
 _ROOM_GAP_CM = 60
@@ -156,7 +158,7 @@ def _options(
     matching = [
         product
         for product in products.values()
-        if product.category == slot.category and product.placeable
+        if serves(product.category, slot.category) and product.placeable
     ]
 
     def price(product: StudioProduct) -> float:
@@ -165,7 +167,7 @@ def _options(
     prices = [price(product) for product in matching if product.price_max_usd]
     usual = median(prices) if prices else 1.0
 
-    def rank(product: StudioProduct) -> tuple[bool, float, str]:
+    def rank(product: StudioProduct) -> tuple[bool, bool, float, str]:
         off_style = bool(style) and product.style != style
         # 20 cm away from the ideal length, or a plainly different colour, counts as much
         # as paying the usual price again.
@@ -178,7 +180,11 @@ def _options(
             if cheapest_first
             else misfit + clash + guess + price(product) / usual
         )
-        return off_style, score, product.id
+        # With the shop's own 3D file the room shows the product itself, not a stand-in.
+        inexact = not cheapest_first and product.model_source not in {
+            ModelSource.SHOP, ModelSource.SUPPLIER_FILE
+        }
+        return off_style, inexact, score, product.id
 
     matching.sort(key=rank)
     # A choice for this exact piece wins over a choice for the whole category.
@@ -200,7 +206,7 @@ def _tones(
             [
                 product.color
                 for product in products
-                if product.category == category and product.placeable and product.color
+                if serves(product.category, category) and product.placeable and product.color
                 and (not style or product.style == style)
             ]
             for category in dict.fromkeys(categories)

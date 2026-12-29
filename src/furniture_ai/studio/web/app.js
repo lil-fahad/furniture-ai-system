@@ -277,7 +277,17 @@
     engine ??= loadScript("three.bundle.js").then(() => loadScript("furniture.js")).then(() => loadScript("viewer.js")).catch((error) => { engine = null; throw error; });
     return engine;
   }
+  const shopModels = new Map();
+  function shopModel(url) {
+    if (!shopModels.has(url)) shopModels.set(url, fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" }).then((response) => {
+      if (!response.ok) throw new Error("no model");
+      return response.arrayBuffer();
+    }).catch((error) => { shopModels.delete(url); throw error; }));
+    // Decoding may take the buffer over, so every piece gets its own copy.
+    return shopModels.get(url).then((bytes) => bytes.slice(0));
+  }
   async function loadModel(product) {
+    if (product.model_source === "shop") return shopModel(product.model_url);
     const response = await fetch(`${API}/products/${product.id}/model`, { headers: state.key ? { "X-API-Key": state.key } : {} });
     if (!response.ok) throw new Error("no model");
     return response.arrayBuffer();
@@ -300,6 +310,7 @@
   }
   const MODEL_ORIGIN = {
     photo_ai: "مجسم ولّده الذكاء المحلي من صورة واحدة. الجهات غير الظاهرة في الصورة تخمين.",
+    shop: "مجسم المنتج نفسه، نشره المتجر في صفحة المنتج.",
     supplier_file: "ملف مجسم رفعته أنت من المورد.",
   };
   const JOB_FAILED = {
@@ -362,6 +373,7 @@
     } })));
     return el("details", { class: "model3d", open: running || state.open3d === product.id, ontoggle: (event) => { if (event.target.open) state.open3d = product.id; else if (state.open3d === product.id) state.open3d = null; } }, el("summary", {}, "المجسم ثلاثي الأبعاد"), ...parts);
   }
+  const serves = (product, category) => product.category === category || (product.category === "sofa" && category === "majlis_sofa");
   const defaultHeight = (product) => state.options.categories.find((item) => item.id === product.category)?.height_cm || 80;
 
   // --- room picture --------------------------------------------------------
@@ -372,7 +384,7 @@
     body.append("view", view, "view.png");
     body.append("room_type", room.room_type);
     body.append("style", state.result.style);
-    // Largest pieces first: the picture takes at most six product photos.
+    // Largest pieces first: at most six product photos go with the 3D view.
     const pieces = [...room.items].filter((item) => item.product?.image_url).sort((a, b) => b.width_cm * b.height_cm - a.width_cm * a.height_cm);
     body.append("product_ids", pieces.map((item) => item.product.id).join(","));
     const photos = state.photos, { id } = await api(`${API}/room-photo`, { method: "POST", body });
@@ -393,7 +405,7 @@
     if (!state.options.room_photo_configured) return null;
     const photo = state.photos[room.id];
     if (photo?.url) return el("div", {}, el("img", { class: "photo", src: photo.url, alt: `صورة تخيلية: ${room.name}` }),
-      el("p", { class: "hint" }, "صورة تخيلية رسمها نموذج FLUX.2 من توزيع غرفتك وصور المنتجات. قد تختلف التفاصيل عن المنتج الحقيقي."));
+      el("p", { class: "hint" }, "صورة تخيلية رسمها نموذج FLUX.2 من العرض ثلاثي الأبعاد وصور المنتجات. قد تختلف التفاصيل عن المنتج الحقيقي."));
     if (photo?.running) return el("p", { class: "hint" }, "يرسم النموذج صورة الغرفة. يستغرق ذلك دقائق على خادم بلا بطاقة رسوميات.");
     return el("button", { type: "button", onclick: (event) => busy(event.target, () => drawPhoto(room)) }, "ارسم صورة واقعية للغرفة");
   }
@@ -410,12 +422,13 @@
   }
   function facts(product) {
     const parts = [];
-    if (product.price_text) parts.push(shopPrice(product.price_text));
+    if (product.price_text) parts.push(`${shopPrice(product.price_text)}${product.price_converted ? ` (نحو ${money(product.price_max_usd)})` : ""}`);
     else if (product.price_max_usd !== null) parts.push(product.price_min_usd !== null && product.price_min_usd < product.price_max_usd ? `${money(product.price_min_usd)} إلى ${money(product.price_max_usd)}` : money(product.price_max_usd));
     if (product.size_source === "usual_for_type") parts.push(product.category === "plant" ? `ارتفاع ${ltr(product.height_cm)} سم تقريباً` : "المتجر لا يذكر المقاس، فاستُخدم المقاس المعتاد. أكّده قبل الشراء");
     else if (product.category === "wall_art") parts.push(`${ltr(`${product.width_cm}×${product.height_cm}`)} سم`);
     else if (product.width_cm) parts.push(`${ltr(`${product.width_cm}×${product.depth_cm}`)} سم`);
     if (product.source === "shopify_catalog" && product.price_max_usd === null && !product.price_text) parts.push("السعر الحالي غير متاح");
+    if (product.category === "bed" && product.model_source === "shop") parts.push("إطار السرير وحده، والمرتبة والوسائد للعرض");
     if (product.minimum_order) parts.push(`أقل طلب ${product.minimum_order}`);
     return parts.join("، ");
   }
@@ -491,7 +504,7 @@
   async function findMissing() {
     if (!$("auto").checked || $("auto-line").hidden) return;
     const missing = neededCategories().filter((category) => !state.searched.has(`${state.style}:${category}`)
-      && !state.products.some((product) => product.category === category && product.width_cm && product.style === state.style));
+      && !state.products.some((product) => serves(product, category) && product.width_cm && product.style === state.style));
     if (!missing.length) return;
     say("أبحث عن منتجات حقيقية لغرفك.", true);
     try {
@@ -615,8 +628,9 @@
     return root;
   }
 
+  const EXACT = new Set(["shop", "supplier_file"]);
   function itemRow(room, item) {
-    const alternatives = state.products.filter((product) => product.category === item.category && product.width_cm);
+    const alternatives = state.products.filter((product) => serves(product, item.category) && product.width_cm);
     const detail = item.product
       ? [item.product.image_url && el("img", { src: item.product.image_url, alt: "", loading: "lazy", referrerpolicy: "no-referrer", crossorigin: item.product.source === "shopify_catalog" ? "anonymous" : null }) || el("div", { class: "noimg" }),
         el("div", {}, link(item.product), el("small", {}, facts(item.product)), el("small", {}, origin(item.product)))]
@@ -625,7 +639,7 @@
     const swap = alternatives.length > 1 ? el("label", {}, "المنتج", el("select", {
       onchange: (event) => { state.choices[`${room.id}:${item.slot}`] = event.target.value; busy($("design"), runDesign); },
     }, ...alternatives.map((product) => el("option", { value: product.id, ...(item.product?.id === product.id ? { selected: true } : {}) }, product.title)))) : null;
-    return el("li", {}, el("b", { class: "n" }, String(item.number)), el("div", {}, el("strong", {}, item.label_ar), el("div", { class: item.product ? "thumb" : "" }, ...detail), swap));
+    return el("li", {}, el("b", { class: "n" }, String(item.number)), el("div", {}, el("strong", {}, item.label_ar), item.product && el("span", { class: `match${EXACT.has(item.product.model_source) ? " exact" : ""}` }, EXACT.has(item.product.model_source) ? "مجسم المنتج نفسه" : item.product.model_source ? "مجسم من صورته" : "شكل تقريبي") || null, el("div", { class: item.product ? "thumb" : "" }, ...detail), swap));
   }
   function drawResult() {
     const result = state.result;
@@ -638,7 +652,7 @@
           room.layout_count > 1 && el("button", { type: "button", onclick: (event) => { state.layouts[room.id] = (room.layout + 1) % room.layout_count; busy(event.target, runDesign); } }, `توزيع آخر (${room.layout + 1} من ${room.layout_count})`) || "", pick("top", "مسقط"), pick("volume", "ثلاثي الأبعاد"))),
         view === "top" ? el("div", { class: "drawing-box" }, topView(room))
           : scene(`room-${room.id}`, { room, items: room.items, label: `${room.name} بثلاثة أبعاد` }, () => volumeView(room)),
-        view === "volume" && el("p", { class: "hint" }, "حرّك الغرفة بإصبعك وقرّبها بإصبعين. الأشكال مبسطة: مقاسها من المنتج ولونها من صورته، وليست نسخة منه. الستائر والتلفاز للعرض فقط.") || null,
+        view === "volume" && el("p", { class: "hint" }, "حرّك الغرفة بإصبعك وقرّبها بإصبعين. القطعة المكتوب عليها «مجسم المنتج نفسه» تظهر كما نشرها المتجر، و«شكل تقريبي» يأخذ من المنتج مقاسه ولونه فقط. الستائر والتلفاز للعرض.") || null,
         view === "volume" && photoPanel(room) || state.photos[room.id]?.url && photoPanel(room) || null,
         ...room.notes.map((note) => el("p", { class: "note" }, note)),
         el("ul", { class: "items" }, ...room.items.map((item) => itemRow(room, item))));

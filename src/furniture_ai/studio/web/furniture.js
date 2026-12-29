@@ -136,11 +136,7 @@ window.StudioFurniture = (() => {
     sofa: seating, armchair: seating, majlis_sofa: floorSeating, bed, dining_chair: chair, office_chair: officeChair, bookcase,
     coffee_table: (k, w, d, h) => { table(k, w, d, h); if (h > 30) k.block(w * 0.8, 2, d * 0.72, 0, h * 0.3, 0, k.paint.dark, 0.6); },
     dining_table: (k, w, d, h) => table(k, w, d, h), desk: (k, w, d, h) => table(k, w, d, h, true), console_table: (k, w, d, h) => table(k, w, d, h, true),
-    tv_stand: (k, w, d, h) => {
-      cabinet(k, w, d, h, { columns: Math.max(2, Math.round(w / 60)) });
-      const wide = Math.min(w * 0.86, 145), screen = new T.MeshStandardMaterial({ color: "#15171a", roughness: 0.25, metalness: 0.2 });
-      k.block(wide * 0.3, 2, 18, 0, h, -2, k.paint.metal, 0.6); k.block(6, 8, 3, 0, h, -4, k.paint.metal, 0.6); k.block(wide, wide * 0.565, 3, 0, h + 7, -2, screen, 0.8);
-    },
+    tv_stand: (k, w, d, h) => cabinet(k, w, d, h, { columns: Math.max(2, Math.round(w / 60)) }),
     nightstand: (k, w, d, h) => cabinet(k, w, d, h, { drawers: 2, columns: 1 }),
     dresser: (k, w, d, h) => cabinet(k, w, d, h, { drawers: 3, columns: Math.max(1, Math.round(w / 70)) }), wardrobe: (k, w, d, h) => cabinet(k, w, d, h, { foot: 5 }),
     storage_cabinet: (k, w, d, h) => cabinet(k, w, d, h, { foot: 5 }), bathroom_vanity: (k, w, d, h) => cabinet(k, w, d, h, { foot: 5, top: k.paint.white }),
@@ -153,5 +149,22 @@ window.StudioFurniture = (() => {
     (BUILDERS[item.category] || ((kitted, w, d, h) => cabinet(kitted, w, d, h)))(k, item.width_cm, item.depth_cm, item.height_cm);
     return k.group;
   }
-  return { build };
+  // Shown for scale on any TV stand; it is not on the shopping list.
+  function television(item, palette) {
+    const k = kit({ ...palette, main: palette.wood }), h = item.height_cm, wide = Math.min(item.width_cm * 0.86, 145);
+    const screen = new T.MeshStandardMaterial({ color: "#15171a", roughness: 0.35, metalness: 0.1 });
+    k.block(wide * 0.3, 2, 18, 0, h, -2, k.paint.metal, 0.6); k.block(6, 8, 3, 0, h, -4, k.paint.metal, 0.6); k.block(wide, wide * 0.565, 3, 0, h + 7, -2, screen, 0.8);
+    return k.group;
+  }
+  // A bed frame is sold without its mattress; one is shown so the bed reads as a bed.
+  function mattress(item, base, palette) {
+    const k = kit({ ...palette, main: palette.textile }), stated = /(\d{2,3})\s*x\s*(\d{3})\b/i.exec(item.product?.title || "");
+    const w = Math.min(stated ? Number(stated[1]) : 999, item.width_cm - 8), d = Math.min(stated ? Number(stated[2]) : 999, item.depth_cm - 8);
+    const z = item.depth_cm / 2 - 3 - d / 2, high = 20, count = w > 125 ? 2 : 1;
+    k.block(w, high, d, 0, base, z, k.paint.white, 6);
+    k.block(w + 2, 8, d * 0.64, 0, base + high - 4, z + d * 0.17, k.paint.textile, 4);
+    for (const x of spread(count, w - 10)) k.block((w - 10) / count - 8, 13, 42, x, base + high - 1, z - d / 2 + 28, k.paint.white, 6).rotation.x = 0.2;
+    return k.group;
+  }
+  return { build, television, mattress };
 })();

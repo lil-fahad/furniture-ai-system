@@ -121,11 +121,13 @@ _WEB_FILES = {
     "three.bundle.js": ("three.bundle.js", "text/javascript; charset=utf-8"),
     "furniture.js": ("furniture.js", "text/javascript; charset=utf-8"),
     "viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
+    "draco_decoder.js": ("draco_decoder.js", "text/javascript; charset=utf-8"),
     "styles.css": ("styles.css", "text/css; charset=utf-8"),
 }
 _WEB_HEADERS = {
     "Content-Security-Policy": (
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' blob:; "
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' blob: "
+        "https://cdn.shopify.com/3d/; worker-src blob:; "
         "img-src 'self' blob: data: https://*.alicdn.com https://cdn.shopify.com; "
         "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     ),
@@ -349,9 +351,15 @@ def add_product(request: ProductLinkCreate, store: Store) -> StudioProduct:
 
 def _save_fetched(products: list[StudioProduct], store: ProductStore) -> list[StudioProduct]:
     kept = []
+    sofas = {product.id for product in products if product.category == "sofa"}
     for product in products:
         previous = store.get(product.id)
-        if previous:
+        if product.category == "majlis_sofa" and (
+            product.id in sofas or (previous and previous.category == "sofa")
+        ):
+            # Found for both rooms. As a sofa it serves either one.
+            product = product.model_copy(update={"category": "sofa"})
+        if previous and previous.model_source not in {None, ModelSource.SHOP}:
             product = product.model_copy(
                 update={"model_source": previous.model_source, "model_turn": previous.model_turn}
             )
@@ -749,12 +757,18 @@ async def start_room_photo(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     layout.resize(PHOTO_SIZE).save(plain := BytesIO(), "PNG")
 
-    def photos() -> tuple[list[tuple[str, int]], list[Image.Image]]:
-        pieces, found = [], []
+    def photos() -> tuple[list[tuple[str, int]], list[Image.Image], list[str]]:
+        pieces, found, exact = [], [], []
         # An id is repeated for every piece of that product in the room.
-        for product_id, count in list(Counter(product_ids.split(",")).items())[:6]:
+        for product_id, count in Counter(product_ids.split(",")).items():
             product = store.get(product_id)
-            if product is None or not product.image_url:
+            if product is None:
+                continue
+            if product.model_source is ModelSource.SHOP:
+                # The 3D view already shows this product itself.
+                exact.append(product.category)
+                continue
+            if not product.image_url or len(found) == 6:
                 continue
             try:
                 raw, media_type = download_listing_photo(
@@ -765,13 +779,13 @@ async def start_room_photo(
                 # A missing photo only costs likeness for that one piece.
                 continue
             pieces.append((product.category, count))
-        return pieces, found
+        return pieces, found, list(dict.fromkeys(exact))
 
-    pieces, found = await run_in_threadpool(photos)
+    pieces, found, exact = await run_in_threadpool(photos)
     key = jobs.start(
         plain.getvalue(),
         product_sheet(found) if found else None,
-        describe(room_type, style, pieces),
+        describe(room_type, style, pieces, exact),
         pictures,
     )
     return RoomPhotoStarted(id=key)

@@ -14,7 +14,7 @@ import tempfile
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -122,7 +122,9 @@ def product_sheet(photos: list[Image.Image]) -> Image.Image:
     return sheet
 
 
-def describe(room_type: str, style: str, pieces: list[tuple[str, int]]) -> str:
+def describe(
+    room_type: str, style: str, pieces: list[tuple[str, int]], exact: Sequence[str] = ()
+) -> str:
     """The instruction for the model. Only fixed words: listing titles stay out of it."""
     prompt = (
         f"Turn image 1, a plain 3D layout of a {_ROOM_NAMES.get(room_type, 'room')}, into a "
@@ -131,6 +133,16 @@ def describe(room_type: str, style: str, pieces: list[tuple[str, int]]) -> str:
         "extra furniture. Keep every piece of furniture separate, in its exact position, size "
         "and direction. "
     )
+    if exact:
+        # Drawn from the shops' own 3D files, so here the layout is the better reference.
+        real = ", ".join(piece.replace("_", " ") for piece in exact)
+        prompt += (
+            f"These pieces in image 1 are accurate models of the real products: {real}. Keep "
+            "each one exactly as it is in image 1: the same shape, proportions, cushions, legs, "
+            "colour and pattern. Only make their fabric, wood and metal look real. "
+        )
+        if not pieces:
+            return f"{prompt}Soft natural daylight, realistic shadows."
     if not pieces:
         look = STYLES[style].look if style in STYLES else "warm modern interior, soft daylight"
         return f"{prompt}Style: {look}. Realistic shadows."
@@ -142,8 +154,8 @@ def describe(room_type: str, style: str, pieces: list[tuple[str, int]]) -> str:
     # The style's own colours are left out here, because they repainted the products.
     return (
         f"{prompt}Image 2 is a sheet of product photos, numbered left to right, top to bottom. "
-        f"{names}. Replace each simple shape with its product from the sheet and copy that "
-        "product exactly: its shape, front, legs, colour and material. "
+        f"{names}. Replace each of these simple shapes with its product from the sheet and "
+        "copy that product exactly: its shape, front, legs, colour and material. "
         "Soft natural daylight, realistic shadows."
     )
 

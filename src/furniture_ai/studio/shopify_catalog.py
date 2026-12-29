@@ -24,24 +24,29 @@ from pydantic import Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from furniture_ai.studio.contracts import (
+    ModelSource,
     ProductFetchResult,
     ProductSource,
     SizeSource,
     StudioProduct,
 )
+from furniture_ai.studio.exchange import rates
 from furniture_ai.studio.marketplace import (
     MarketplaceError,
     MarketplaceUnavailable,
     Ranker,
 )
-from furniture_ai.studio.programs import CATEGORIES, SAR_PER_USD, search_words
+from furniture_ai.studio.programs import CATEGORIES, SAR_PER_USD, model_words, search_words
+from furniture_ai.studio.shop_model import is_shop_model, size_from_model
 from furniture_ai.studio.sizes import size_from_text, usual_size
 
 _ENDPOINT = "https://catalog.shopify.com/api/ucp/mcp"
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _PRICE_AGE = timedelta(minutes=10)
 _LISTING_AGE = timedelta(hours=24)
-_KEPT_PER_CATEGORY = 6
+_KEPT_PER_CATEGORY = 8
+_KEPT_MODELS = 4
+_NO_SHOP_MODELS = {"plant"}
 _ENOUGH = 4
 # A whole home needs dozens of searches, and the catalogue sometimes asks for a pause.
 _PAUSES = (1.5, 4.0)
@@ -57,13 +62,13 @@ _PIECES: dict[str, tuple[str, float]] = {
     "armchair": (r"arm ?chair|accent chair|lounge chair|club chair|كرسي", 50),
     "coffee_table": (r"coffee table|cocktail table|cent(?:er|re) table|طاولة", 30),
     "tv_stand": (
-        r"tv (?:\w+ ){0,2}?(?:stand|unit|cabinet|console|table)|media console|تلفزيون", 50
+        r"tv (?:\w+ ){0,2}?(?:stand|unit|cabinet|console|table|bench)|media console|تلفزيون", 50
     ),
     "majlis_sofa": (r"majlis|sofa|floor seating|floor couch|مجلس|جلس", 120),
     "bed": (r"\bbed\b|bedframe|سرير", 90),
     "nightstand": (r"night ?stand|bedside|كومود", 25),
     "wardrobe": (r"wardrobe|armoire|closet|دولاب|خزان", 80),
-    "dresser": (r"dresser|vanity|chest of drawers|تسريح", 50),
+    "dresser": (r"dresser|vanity|chest of (?:\w+ )?drawers|تسريح", 50),
     "dining_table": (r"dining (?:\w+ )?table|table|طاولة", 80),
     "dining_chair": (r"chair|كرسي", 25),
     "desk": (r"desk|مكتب", 40),
@@ -79,11 +84,17 @@ _PIECES: dict[str, tuple[str, float]] = {
     "wall_art": (r"art|print|painting|canvas|poster|لوح", 15),
     "plant": (r"plant|tree|palm|monstera|نبت|شجر", 25),
 }
+# Pieces the names above would let in: work chairs at a dining table, wardrobes without doors.
+_OTHER_PIECE = {
+    "dining_chair": re.compile(r"\b(?:office|swivel|desk|gaming|arm ?chair)\b", re.IGNORECASE),
+    "wardrobe": re.compile(r"\bwardrobe frame\b|\bopen wardrobe\b", re.IGNORECASE),
+}
 # Corner and set listings state the size of one part, not the floor they take.
 _NOT_FURNITURE = re.compile(
     r"\b(?:[lu][ -]?shaped?|sectional|corner sofa|modular|set of [2-9]|"
     r"[2-9][ -]?piece|covers?|slipcovers?|"
     r"protector|mounts?|brackets?|replacement|legs? only|hardware|"
+    r"used|refurbished|pre-?owned|second[ -]?hand|"
     r"miniature|doll|dollhouse|barbie|toys?|pet|dog|cat|bedding|sheets?|duvet|mattress topper|"
     r"swatch|sample|poster|pattern pdf|plans?|digital|3d model|print|outdoor|patio|set of screws|"
     r"legs|feet|casters?|runner|tablecloth|pillow ?cases?|cushion covers?|baby|crib)\b",
@@ -160,17 +171,21 @@ def _dicts(value: object) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
-def _price(value: object) -> tuple[float | None, str | None]:
-    """Dollars when the currency is pegged, plus the shop's own words."""
+def _price(value: object) -> tuple[float | None, str | None, bool]:
+    """Dollars, the shop's own words, and whether the dollars are a daily conversion."""
     if not isinstance(value, dict):
-        return None, None
+        return None, None, False
     amount, currency = value.get("amount"), str(value.get("currency", ""))
     if not isinstance(amount, int) or amount <= 0 or not re.fullmatch(r"[A-Z]{3}", currency):
-        return None, None
+        return None, None, False
     digits = 3 if currency in _THREE_DECIMALS else 0 if currency in _NO_DECIMALS else 2
     real = amount / 10**digits
     rate = _PER_USD.get(currency)
-    return (round(real / rate, 2) if rate else None), f"{real:,.{digits}f} {currency}"
+    text = f"{real:,.{digits}f} {currency}"
+    if rate:
+        return round(real / rate, 2), text, False
+    dollars = rates.dollars(real, currency)
+    return dollars, text, dollars is not None
 
 
 def _image(product: dict[str, Any], variant: dict[str, Any]) -> str | None:
@@ -182,6 +197,18 @@ def _image(product: dict[str, Any], variant: dict[str, Any]) -> str | None:
             # Shopify's CDN resizes on request, which keeps phones from loading 4 MB photos.
             query = dict(parse_qsl(parts.query)) | {"width": "800"}
             return urlunsplit(parts._replace(query=urlencode(query)))
+    return None
+
+
+def _model(product: dict[str, Any], variant: dict[str, Any]) -> str | None:
+    """The shop's own 3D file of this product, in the one format browsers read."""
+    for media in [*_dicts(variant.get("media")), *_dicts(product.get("media"))]:
+        if media.get("type") != "model_3d":
+            continue
+        for source in [*_dicts(media.get("sources")), media]:
+            url = str(source.get("url", ""))
+            if is_shop_model(url):
+                return url
     return None
 
 
@@ -207,11 +234,12 @@ def product_from_catalog(
         f"{_plain(entry.get('description'))}\n{_plain(variant.get('description'))}",
         category,
     )
+    model = _model(entry, variant)
     source = SizeSource.LISTING if size else SizeSource.UNKNOWN
     if size is None:
         size = usual_size(f"{options} {title}", category)
         source = SizeSource.USUAL if size else source
-    usd, price_text = _price(variant.get("price"))
+    usd, price_text, converted = _price(variant.get("price"))
     seller = variant.get("seller")
     seller = seller if isinstance(seller, dict) else {}
     try:
@@ -224,6 +252,9 @@ def product_from_catalog(
             price_min_usd=usd,
             price_max_usd=usd,
             price_text=price_text,
+            price_converted=converted,
+            model_url=model,
+            model_source=ModelSource.SHOP if model else None,
             supplier_name=str(seller.get("name") or "").strip()[:300] or None,
             supplier_url=str(seller.get("url") or "") or None,
             width_cm=size.width_cm if size else None,
@@ -247,6 +278,23 @@ _ORDINARY = {
 _ONLY_A_FILE = re.compile(r"download|printable|\bset of\b|\bpieces?\b", re.IGNORECASE)
 
 
+def _measured(product: StudioProduct) -> StudioProduct:
+    """Take the size from the shop's 3D file, which shows exactly what is delivered."""
+    if not product.model_url:
+        return product
+    found = size_from_model(product.model_url, product.category)
+    if found is None:
+        # A model at the wrong scale is not this piece, so the simple shape stays.
+        return product.model_copy(update={"model_url": None, "model_source": None})
+    size, turn = found
+    flat = product.category in {"rug", "wall_art"}
+    return product.model_copy(update={
+        "width_cm": size.width_cm, "depth_cm": size.depth_cm,
+        "height_cm": size.height_cm if size.height_cm and not (flat and size.height_cm < 1) else 1,
+        "size_source": SizeSource.MODEL, "size_text": None, "model_turn": turn,
+    })
+
+
 def _suits(product: StudioProduct, category: str, price_max_usd: float | None) -> bool:
     names, floor = _PIECES[category]
     if category == "wall_art" and _ONLY_A_FILE.search(product.title):
@@ -254,8 +302,10 @@ def _suits(product: StudioProduct, category: str, price_max_usd: float | None) -
     ordinary = _ORDINARY.get(category)
     title = ordinary.sub(" ", product.title) if ordinary else product.title
     price = product.price_max_usd
+    unsuited = _OTHER_PIECE.get(category)
     return bool(
-        re.search(names, product.title, re.IGNORECASE)
+        not (unsuited and unsuited.search(product.title))
+        and re.search(names, product.title, re.IGNORECASE)
         and not _NOT_FURNITURE.search(title)
         and (price is None or price >= floor)
         and (price_max_usd is None or (price is not None and price <= price_max_usd))
@@ -318,19 +368,21 @@ class ShopifyCatalog:
         *,
         price_max_usd: float | None = None,
         style: str | None = None,
+        stated_new: bool = True,
     ) -> list[StudioProduct]:
         """Products that can be shipped to the buyer's country, best match first."""
         self.lookups += 1
+        filters: dict[str, Any] = {
+            "available": True, "ships_to": {"country": self._settings.shopify_ship_to}
+        }
+        if stated_new:
+            filters["condition"] = ["new"]
         content = self._call(
             "search_catalog",
             {
                 "query": query[:200],
                 "context": self._context(),
-                "filters": {
-                    "available": True,
-                    "condition": ["new"],
-                    "ships_to": {"country": self._settings.shopify_ship_to},
-                },
+                "filters": filters,
                 "pagination": {"limit": 10},
             },
         )
@@ -357,7 +409,7 @@ class ShopifyCatalog:
 
         def ready(product: StudioProduct) -> bool:
             return (
-                product.size_source is SizeSource.LISTING
+                product.size_source in {SizeSource.LISTING, SizeSource.MODEL}
                 and product.price_max_usd is not None
                 and product.price_max_usd <= CATEGORIES[product.category].sensible_usd
             )
@@ -365,19 +417,30 @@ class ShopifyCatalog:
         def one(category: str) -> list[StudioProduct]:
             query = (queries or {}).get(category) or search_words(category, style)
             found: list[StudioProduct] = []
+            with_model: list[StudioProduct] = []
             # Many shops leave the size out, so later searches ask for it, then drop the style.
             spec = CATEGORIES[category]
             plain = f"{spec.second_query or spec.search_query} dimensions width depth cm"
-            for words in (query, f"{query} dimensions cm", plain):
+            exact = model_words(category, style)
+            for words in (exact, query, f"{query} dimensions cm", plain):
+                if words is exact and (queries or category in _NO_SHOP_MODELS):
+                    continue
                 known = {product.id for product in found}
                 found += [
                     product
                     for product in self.search(
-                        words, category, price_max_usd=price_max_usd, style=style[:40] or None
+                        words, category, price_max_usd=price_max_usd, style=style[:40] or None,
+                        # Shops with 3D files often leave the condition out.
+                        stated_new=words is not exact,
                     )
                     if product.id not in known
                 ]
-                if sum(map(ready, found)) >= _ENOUGH:
+                if words is exact:
+                    # Kept only for the models; the wider search follows in any case.
+                    with_model = [p for p in found if p.model_url][:_KEPT_MODELS]
+                    with ThreadPoolExecutor(max_workers=_KEPT_MODELS) as pool:
+                        found = [p for p in pool.map(_measured, with_model) if p.model_url]
+                elif sum(map(ready, found)) >= _ENOUGH + len(with_model):
                     break
             if rank and found:
                 order = rank(category, [{"id": p.id, "title": p.title} for p in found])
@@ -442,7 +505,7 @@ class ShopifyCatalog:
         content = self._call("lookup_catalog", {"ids": [gid], "context": self._context()})
         for entry in _dicts(content["products"]):
             if entry.get("id") == gid:
-                return product_from_catalog(entry, category, style=style)
+                return _measured(product_from_catalog(entry, category, style=style))
         raise MarketplaceError("The marketplace no longer has this product")
 
 
@@ -451,10 +514,18 @@ def _age(product: StudioProduct) -> timedelta:
 
 
 def _keep_own_facts(fresh: StudioProduct, saved: StudioProduct) -> StudioProduct:
-    kept: dict[str, Any] = {"model_source": saved.model_source, "model_turn": saved.model_turn}
+    kept: dict[str, Any] = {}
+    if saved.model_source is not None and not (
+        saved.model_source is ModelSource.SHOP and fresh.model_url != saved.model_url
+    ):
+        kept = {"model_source": saved.model_source, "model_turn": saved.model_turn}
+    else:
+        fresh = _measured(fresh)
+        if fresh.model_url is None:
+            kept = {"model_turn": saved.model_turn}
     if fresh.image_url == saved.image_url:
         kept["color"] = saved.color
-    if saved.size_source is SizeSource.USER or not fresh.placeable:
+    if saved.size_source in {SizeSource.USER, SizeSource.MODEL} or not fresh.placeable:
         for name in ("width_cm", "depth_cm", "height_cm", "size_source", "size_text"):
             kept[name] = getattr(saved, name)
     return fresh.model_copy(update=kept)
@@ -486,5 +557,7 @@ def refresh(products: list[StudioProduct], catalog: ShopifyCatalog | None) -> li
         if _age(product) > _LISTING_AGE:
             label = CATEGORIES[product.category].label_ar
             blank |= {"title": label, "image_url": None, "color": None}
+            if product.model_source is ModelSource.SHOP:
+                blank |= {"model_url": None, "model_source": None}
         renewed[product.id] = product.model_copy(update=blank)
     return [renewed.get(product.id, product) for product in products]

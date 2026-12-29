@@ -113,8 +113,18 @@ window.StudioViewer = (() => {
     return tag;
   }
 
+  let reader = null;
+  function modelReader() {
+    if (!reader) {
+      // Many shops compress their models; the decoder is served by this app.
+      const draco = new T.DRACOLoader().setDecoderPath("./").setDecoderConfig({ type: "js" });
+      reader = new T.GLTFLoader().setDRACOLoader(draco);
+    }
+    return reader;
+  }
+
   async function sizedModel(item, bytes) {
-    const { scene } = await new T.GLTFLoader().parseAsync(bytes, "");
+    const { scene } = await modelReader().parseAsync(bytes, "");
     const turned = new T.Group(), fitted = new T.Group();
     turned.add(scene);
     turned.rotation.y = (item.product.model_turn || 0) * Math.PI / 2;
@@ -127,6 +137,19 @@ window.StudioViewer = (() => {
     return fitted;
   }
 
+  // Height of the slats in the middle of a bed frame, or null if a mattress already lies there.
+  function slats(model, item) {
+    model.updateMatrixWorld(true);
+    const ray = new T.Raycaster(), down = new T.Vector3(0, -1, 0), found = [];
+    for (let step = -6; step <= 6; step++) {
+      ray.set(new T.Vector3(item.width_cm * 0.2, 500, item.depth_cm * 0.04 * step), down);
+      const [hit] = ray.intersectObject(model, true);
+      if (hit) found.push(hit.point.y);
+    }
+    const top = found.length ? Math.max(...found) : 0;
+    return top > 42 ? null : Math.max(top, 18);
+  }
+
   // items: {number, center, rotation_degrees, width_cm, depth_cm, height_cm, product}
   const DEFAULT_PALETTE = { wall: "#efe7da", floor: "#c9a57b", textile: "#d9c8ae", wood: "#a9774a", metal: "#3a3632" };
 
@@ -137,7 +160,7 @@ window.StudioViewer = (() => {
     renderer.domElement.setAttribute("aria-label", label);
     host.replaceChildren(renderer.domElement);
     const scene = new T.Scene(), camera = new T.PerspectiveCamera(42, 1, 5, 20000);
-    const sun = new T.DirectionalLight("#fff3e0", 1.7);
+    const sun = new T.DirectionalLight("#fff3e0", 1.05);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = T.PCFSoftShadowMap;
     sun.castShadow = true;
@@ -145,12 +168,16 @@ window.StudioViewer = (() => {
     sun.shadow.bias = -0.0004;
     sun.shadow.normalBias = 1.5;
     sun.shadow.radius = 5;
-    scene.add(new T.HemisphereLight("#fffdf8", "#e6dccd", 2.3), sun, sun.target);
+    const studio = new T.PMREMGenerator(renderer);
+    scene.environment = studio.fromScene(new T.RoomEnvironment(), 0.04).texture;
+    scene.environmentIntensity = 0.3;
+    studio.dispose();
+    scene.add(new T.HemisphereLight("#fffdf8", "#efe6d8", 0.9), sun, sun.target);
     const hung = room ? drawShell(scene, room, palette) : [];
     const facing = (item) => { const turn = -item.rotation_degrees * Math.PI / 180; return { x: Math.sin(turn), y: Math.cos(turn) }; };
 
     let closed = false;
-    const tags = [], loading = [], tall = [];
+    const tags = [], loading = [], tall = [], places = [];
     const seeThrough = (eye) => tall.forEach(({ place, item }) => {
       const ex = eye ? eye.x - middle.x : 0, ez = eye ? eye.z - middle.z : 0, far = Math.hypot(ex, ez) || 1;
       fade(place, ((item.center.x - middle.x) * ex + (item.center.y - middle.z) * ez) / far > reach * 0.12);
@@ -165,13 +192,19 @@ window.StudioViewer = (() => {
       const replace = (next) => { place.remove(shape); shape = next; place.add(shape); render(); };
       place.add(shape);
       if (item.number) { const tag = numberTag(String(item.number)); tag.position.y = item.height_cm + (item.layer === "wall" ? 8 : 22); if (item.layer === "floor") tag.position.set(item.width_cm / 2 - 14, 12, item.depth_cm / 2 - 14); tags.push(tag); place.add(tag); }
+      if (item.category === "tv_stand" && room) place.add(window.StudioFurniture.television(item, palette));
       scene.add(place);
+      places.push({ place, item });
       if (item.layer === "solid" && item.height_cm > 135 && item.width_cm > 55) tall.push({ place, item });
       if (item.layer === "wall") hung.push({ part: place, at: item.center, normal: facing(item) });
       if (item.product?.model_source) {
         loading.push(loadModel(item.product).then((bytes) => sizedModel(item, bytes)).then((model) => {
           if (closed) return;
           model.traverse((part) => { part.castShadow = part.receiveShadow = true; });
+          if (item.category === "bed" && room) {
+            const base = slats(model, item);
+            if (base !== null) place.add(window.StudioFurniture.mattress(item, base, palette));
+          }
           replace(model);
         }).catch(() => { /* the simple shape stays */ }));
       }
@@ -255,12 +288,16 @@ window.StudioViewer = (() => {
       lens.position.copy(spots.reduce((best, spot) => (spot.score > best.score ? spot : best)).at);
       lens.lookAt(centre);
       const before = renderer.getSize(new T.Vector2()), ratio = renderer.getPixelRatio();
+      // A plant or lamp right in front of the lens would hide the room behind it.
+      const near = places.filter(({ item }) => item.layer === "solid" && item.width_cm < 80 && Math.hypot(item.center.x - lens.position.x, item.center.y - lens.position.z) < 170);
+      near.forEach(({ place }) => { place.visible = false; });
       tags.forEach((tag) => { tag.visible = false; });
       seeThrough(null); hideHung(lens.position);
       renderer.setPixelRatio(1); renderer.setSize(width, height, false); renderer.setClearColor("#f3efe8", 1);
       renderer.render(scene, lens);
       const blob = await new Promise((done) => renderer.domElement.toBlob(done, "image/png"));
       tags.forEach((tag) => { tag.visible = true; });
+      near.forEach(({ place }) => { place.visible = true; });
       renderer.setClearColor("#000", 0); renderer.setPixelRatio(ratio); renderer.setSize(before.x, before.y);
       render();
       return blob;

@@ -139,6 +139,7 @@ class ProductSource(StrEnum):
 class SizeSource(StrEnum):
     LISTING = "listing_attributes"
     USER = "user_entered"
+    MODEL = "shop_model"
     # The shop states none; this is the usual size of such a piece.
     USUAL = "usual_for_type"
     UNKNOWN = "unknown"
@@ -148,6 +149,8 @@ class ModelSource(StrEnum):
     # Generated from one photo: unseen sides are the model's guess.
     PHOTO_AI = "photo_ai"
     SUPPLIER_FILE = "supplier_file"
+    # Published by the shop with the listing: the product itself.
+    SHOP = "shop"
 
 
 # Digits are Alibaba's own ids; other catalogues carry their name in front.
@@ -181,6 +184,8 @@ class StudioProduct(_Strict):
     price_max_usd: float | None = Field(default=None, ge=0)
     # The shop's own price and currency, when it is not in dollars.
     price_text: str | None = Field(default=None, max_length=60)
+    # The dollar price is a conversion at the latest daily rate.
+    price_converted: bool = False
     # Read from the listing photo, to match pieces with each other.
     color: str | None = Field(default=None, pattern=r"^#[0-9a-f]{6}$")
     minimum_order: int | None = Field(default=None, ge=1)
@@ -198,6 +203,7 @@ class StudioProduct(_Strict):
     source: ProductSource
     retrieved_at: str
     model_source: ModelSource | None = None
+    model_url: str | None = Field(default=None, max_length=2000)
     # Quarter turns that make the model's front face away from the wall.
     model_turn: int = Field(default=0, ge=0, le=3)
 

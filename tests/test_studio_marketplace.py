@@ -6,12 +6,12 @@ import json
 import struct
 import time
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from email.message import EmailMessage, Message
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,6 +20,7 @@ from PIL import Image
 from furniture_ai.api_entry import app
 from furniture_ai.studio import api as studio_api
 from furniture_ai.studio import inquiries as mail
+from furniture_ai.studio import shop_model
 from furniture_ai.studio.alibaba_api import (
     AlibabaAccount,
     AlibabaClient,
@@ -28,7 +29,13 @@ from furniture_ai.studio.alibaba_api import (
     get_alibaba_settings,
     sign,
 )
-from furniture_ai.studio.contracts import InquiryState, SizeSource, StudioProduct
+from furniture_ai.studio.contracts import (
+    InquiryState,
+    SizeSource,
+    StudioDesignRequest,
+    StudioProduct,
+)
+from furniture_ai.studio.exchange import ExchangeRates, read_rates
 from furniture_ai.studio.inquiries import (
     InquiryLog,
     InquirySettings,
@@ -59,6 +66,7 @@ from furniture_ai.studio.photo3d import (
     get_photo3d_settings,
     validate_glb,
 )
+from furniture_ai.studio.programs import serves
 from furniture_ai.studio.room_photo import (
     SHEET,
     SIZE,
@@ -68,6 +76,7 @@ from furniture_ai.studio.room_photo import (
     get_room_photo_settings,
     product_sheet,
 )
+from furniture_ai.studio.service import design_home
 from furniture_ai.studio.shopify_catalog import (
     ShopifyCatalog,
     ShopifyCatalogSettings,
@@ -75,14 +84,17 @@ from furniture_ai.studio.shopify_catalog import (
     refresh,
 )
 from furniture_ai.studio.sizes import parse_size, size_from_attributes, size_from_text
+from furniture_ai.studio.store import ProductStore
 
 API = "/api/v2/studio"
+RATES = f"observation_date,DEXUSEU\n{datetime.now(UTC).date().isoformat()},1.0711\n"
 
 
 @pytest.fixture(autouse=True)
 def no_live_catalogue(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("SHOPIFY_CATALOG", "0")
     monkeypatch.setattr("furniture_ai.studio.colors.photo_color", lambda url, category: None)
+    monkeypatch.setattr("furniture_ai.studio.shopify_catalog.rates", ExchangeRates(lambda: RATES))
     get_shopify_settings.cache_clear()
     yield
     get_shopify_settings.cache_clear()
@@ -741,7 +753,11 @@ def test_catalogue_listing_keeps_its_source_price_and_link() -> None:
     assert found.image_url == "https://cdn.shopify.com/s/files/1/a.png?v=2&width=800"
 
 
-def test_unpegged_currency_is_shown_but_not_converted() -> None:
+def test_other_currencies_are_converted_only_with_a_published_rate() -> None:
+    euros = listing(variant={"price": {"amount": 71389, "currency": "EUR"}})
+    [found] = shop_catalog(euros).search("sofa", "sofa")
+    assert (found.price_text, found.price_max_usd) == ("713.89 EUR", 764.65)
+    assert found.price_converted
     entry = listing(variant={"price": {"amount": 1599900, "currency": "INR"}})
     [found] = shop_catalog(entry).search("sofa", "sofa")
     assert (found.price_text, found.price_max_usd) == ("15,999.00 INR", None)
@@ -951,6 +967,105 @@ def test_api_sends_by_itself_only_with_a_mailbox(monkeypatch: pytest.MonkeyPatch
     assert client.get(f"{API}/inquiries").json()["items"][0]["state"] == "sent"
 
 
+# --- the shop's own 3D model -----------------------------------------------------------
+
+GLB = "https://cdn.shopify.com/3d/models/o/abc/sofa.glb"
+
+
+def model_header(width: float, height: float, depth: float) -> dict[str, Any]:
+    """A box in metres, stored at half size under a node that doubles and turns it."""
+    half = [width / 4, height / 4, depth / 4]
+    box = {"min": [-value for value in half], "max": half}
+    return {
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"scale": [2, 2, 2], "children": [1]}, {"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [box],
+    }
+
+
+def test_model_gives_true_size_and_front(monkeypatch: pytest.MonkeyPatch) -> None:
+    def measured(size: tuple[float, float, float], category: str) -> Any:
+        monkeypatch.setattr(shop_model, "read_header", lambda _: model_header(*size))
+        found = shop_model.size_from_model(GLB, category)
+        return found and ((found[0].width_cm, found[0].depth_cm, found[0].height_cm), found[1])
+
+    assert measured((2.28, 0.83, 0.95), "sofa") == ((228, 95, 83), 0)
+    # Lying along the other axis, it is turned so its front faces the room.
+    assert measured((0.95, 0.83, 2.28), "sofa") == ((228, 95, 83), 1)
+    assert measured((0.55, 0.45, 0.9), "coffee_table") == ((90, 55, 45), 1)
+    # Modelled in centimetres instead of metres: not usable at true size.
+    assert measured((228, 83, 95), "sofa") is None
+
+
+@pytest.mark.parametrize("url", [
+    "http://cdn.shopify.com/3d/models/a.glb",
+    "https://cdn.shopify.com.evil.example/3d/models/a.glb",
+    "https://cdn.shopify.com/s/files/a.glb",
+    "https://cdn.shopify.com/3d/models/a.usdz",
+])
+def test_models_come_only_from_the_shop_file_host(url: str) -> None:
+    assert not shop_model.is_shop_model(url)
+    with pytest.raises(ValueError, match="Not a shop model"):
+        shop_model.read_header(url)
+
+
+def test_products_with_their_own_model_are_measured_and_preferred(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shop_model, "read_header", lambda _: model_header(2.28, 0.83, 0.95))
+    media = [
+        {"type": "image", "url": "https://cdn.shopify.com/s/files/1/a.png?v=2"},
+        {"type": "model_3d", "sources": [{"url": GLB.replace(".glb", ".usdz")}, {"url": GLB}]},
+    ]
+    plain, real = listing(key="plainsofa1"), listing(key="modelsofa1", media=media)
+    calls: list[Any] = []
+    products = shop_catalog(plain, real, calls=calls).fetch(["sofa"], style="japandi").products
+    exact = next(product for product in products if product.id == "shopify-modelsofa1")
+    assert (exact.model_url, exact.model_source) == (GLB, "shop")
+    assert (exact.width_cm, exact.size_source) == (228, SizeSource.MODEL)
+    assert calls[0][1]["query"].startswith("IKEA 3-seat sofa")
+
+    room = {"id": "r", "room_type": "living_room", "width_cm": 560, "length_cm": 460}
+    request = StudioDesignRequest.model_validate({"manual_rooms": [room], "style": "japandi"})
+    result = design_home(request, products)
+    chosen = next(item for item in result.rooms[0].items if item.category == "sofa")
+    assert chosen.product and chosen.product.id == exact.id
+
+
+def test_a_sofa_found_for_the_majlis_still_serves_the_living_room(tmp_path: Path) -> None:
+    store = ProductStore(tmp_path / "p.sqlite3")
+    [sofa] = shop_catalog(listing()).search("x", "sofa")
+    majlis = sofa.model_copy(update={"category": "majlis_sofa"})
+    studio_api._save_fetched([sofa, majlis], store)
+    assert [product.category for product in store.list()] == ["sofa"]
+    assert serves("sofa", "majlis_sofa") and not serves("majlis_sofa", "sofa")
+
+
+def test_exchange_rates_are_recent_or_absent() -> None:
+    text = (
+        "observation_date,DEXUSEU,DEXUSUK,DEXUSAL,DEXCAUS,DEXINUS,DEXSZUS\n"
+        "1980-01-02,,2.25,1.10,1.16,8.0,1.58\n"
+        "2026-12-23,1.0700,1.28,0.65,1.43,92.8,0.86\n"
+        "2026-12-24,1.0711,,,1.25,,\n"
+    )
+    found = read_rates(text, today=date(2026, 12, 29))
+    assert (found["EUR"], found["CAD"], found["GBP"]) == (1.0711, 0.8, 1.28)
+    # An old file must never price anything.
+    assert read_rates(text, today=date(2027, 6, 1)) == {}
+    rates = ExchangeRates(lambda: (_ for _ in ()).throw(URLError("down")))
+    assert rates.dollars(10, "EUR") is None
+
+
+def test_model_decoder_is_served_and_allowed() -> None:
+    client = TestClient(app)
+    page = client.get("/studio/draco_decoder.js")
+    assert page.status_code == 200 and "Apache License" in page.text[:400]
+    policy = page.headers["content-security-policy"]
+    assert "https://cdn.shopify.com/3d/" in policy and "worker-src blob:" in policy
+
+
 # --- room picture ----------------------------------------------------------------------
 
 
@@ -997,3 +1112,6 @@ def test_product_sheet_holds_every_photo_in_the_order_described() -> None:
     prompt = describe("bedroom", "", [("bed", 1), ("nightstand", 2)])
     assert "photo 1: the bed; photo 2: the nightstand (2 identical pieces" in prompt
     assert "add no windows" in prompt
+    kept = describe("bedroom", "", [("wall_art", 1)], ["bed"])
+    assert "accurate models of the real products: bed." in kept and "photo 1: the wall art" in kept
+    assert "Image 2" not in describe("bedroom", "", [], ["bed"])
