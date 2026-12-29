@@ -69,5 +69,13 @@ a{color:var(--accent);overflow-wrap:anywhere}
 .scroll{overflow-x:auto}
 table{border-collapse:collapse;width:100%}
 th,td{text-align:start;padding:8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;vertical-align:top}
+.model3d{margin-top:6px}
+.model3d summary{font-weight:400}
+.model3d button{margin:0 0 8px;margin-inline-end:8px}
+.model3d label{margin:0 0 8px}
+.scene{max-width:620px;margin:0 auto 12px;border-radius:8px;overflow:hidden;background:var(--floor);touch-action:none}
+.scene canvas{display:block}
+#read-page{margin-bottom:12px}
+#searches a{display:inline-block;padding:8px 0}
 @media(max-width:520px){.row{grid-template-columns:1fr 1fr}.opening{grid-template-columns:1fr 1fr}.opening button{justify-self:start}.product{grid-template-columns:52px minmax(0,1fr)}.product>button{grid-column:2;justify-self:start;padding-inline:0}.product img,.product .noimg{width:52px;height:52px}}
 @media print{header p,section:not([aria-labelledby=design-title]),#design,#budget,label,button{display:none!important}section{border:0;padding:0}.result-room{break-inside:avoid}}

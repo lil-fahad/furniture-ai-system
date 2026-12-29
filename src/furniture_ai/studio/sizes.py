@@ -100,3 +100,8 @@ def size_from_attributes(
             found.append(parsed)
     footprints = {(size.width_cm, size.depth_cm) for size in found}
     return found[0] if len(footprints) == 1 else None
+
+
+def names_other_part(text: str) -> bool:
+    """True when nearby words tie a size to the carton or a component."""
+    return _NOT_PRODUCT.search(text.lower()) is not None

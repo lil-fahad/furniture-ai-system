@@ -39,6 +39,12 @@
   }
 
   const ERRORS = [
+    [/local model/, "نموذج الذكاء المحلي لا يستجيب. تأكد أنه يعمل على الخادم ثم حاول مرة أخرى."],
+    [/larger than 40 MB/, "ملف المجسم أكبر من 40 ميجابايت."],
+    [/refer to other files/, "ملف المجسم ناقص لأنه يعتمد على ملفات أخرى. اطلب من المورد ملف GLB واحداً مكتملاً."],
+    [/3D file/, "ملف المجسم غير صالح. المطلوب ملف بصيغة GLB."],
+    [/3D is not installed/, "تحويل الصور إلى مجسمات غير مثبت على هذا الخادم."],
+    [/listing photo/, "تعذر استخدام صورة المنتج من Alibaba. احفظ الصورة عندك ثم ارفعها."],
     [/not plausible/, "المقاس لا يناسب هذا النوع. تأكد أنه بالسنتيمتر وأن العرض والعمق غير معكوسين."],
     [/must open one Alibaba|alibaba\.com link/, "الرابط يجب أن يكون لصفحة منتج واحد في alibaba.com."],
     [/past the end of its wall/, "أحد الأبواب أو النوافذ يتجاوز طول جداره. راجع بُعده وعرضه."],
@@ -227,24 +233,119 @@
     $("plan-canvas").classList.toggle("drawing", on);
   }
 
+  // --- 3D ----------------------------------------------------------------
+  let engine = null;
+  const viewers = new Map();
+  function loadScript(src) {
+    return new Promise((done, failed) => document.head.append(el("script", { src, onload: done, onerror: () => failed(new Error("تعذر تحميل عارض المجسمات.")) })));
+  }
+  function loadEngine() {
+    engine ??= loadScript("three.bundle.js").then(() => loadScript("viewer.js")).catch((error) => { engine = null; throw error; });
+    return engine;
+  }
+  async function loadModel(product) {
+    const response = await fetch(`${API}/products/${product.id}/model`, { headers: state.key ? { "X-API-Key": state.key } : {} });
+    if (!response.ok) throw new Error("no model");
+    return response.arrayBuffer();
+  }
+  function closeScene(key) { viewers.get(key)?.(); viewers.delete(key); }
+  // Browsers without WebGL get the fallback drawing instead.
+  function scene(key, options, fallback) {
+    const host = el("div", { class: "scene" }, el("p", { class: "hint" }, "جار تحميل المجسم"));
+    loadEngine().then(() => {
+      if (!host.isConnected) return;
+      closeScene(key);
+      viewers.set(key, window.StudioViewer.show(host, { ...options, loadModel }));
+    }).catch(() => host.replaceChildren(fallback()));
+    return host;
+  }
+  const MODEL_ORIGIN = {
+    photo_ai: "مجسم ولّده الذكاء المحلي من صورة واحدة. الجهات غير الظاهرة في الصورة تخمين.",
+    supplier_file: "ملف مجسم رفعته أنت من المورد.",
+  };
+  const JOB_FAILED = {
+    no_product: "لم يظهر منتج واحد واضح في الصورة. جرّب صورة للمنتج وحده بخلفية بسيطة.",
+    timeout: "استغرق التحويل وقتاً أطول من المسموح على هذا الخادم.",
+    failed: "فشل تحويل الصورة إلى مجسم.",
+  };
+  const jobs = new Map();
+  function watchJob(id) {
+    if (jobs.has(id)) return;
+    jobs.set(id, setInterval(async () => {
+      let status;
+      try { status = await api(`${API}/products/${id}/photo3d`); } catch { return; }
+      if (status.state === "running") return;
+      clearInterval(jobs.get(id));
+      jobs.delete(id);
+      await loadProducts().catch(() => {});
+      if (status.state === "done") { say("المجسم جاهز.", true); if (state.result) busy($("design"), runDesign); }
+      else say(JOB_FAILED[status.message] || JOB_FAILED.failed);
+    }, 4000));
+  }
+  async function convertPhoto(product, file) {
+    const body = new FormData();
+    if (file) body.append("image", file);
+    await api(`${API}/products/${product.id}/photo3d`, { method: "POST", body: file ? body : undefined });
+    watchJob(product.id);
+    drawProducts();
+  }
+  function modelPanel(product) {
+    const parts = [], running = jobs.has(product.id);
+    if (product.model_source) {
+      const host = el("div", {});
+      parts.push(el("small", {}, MODEL_ORIGIN[product.model_source]),
+        el("button", { type: "button", onclick: () => {
+          const w = product.width_cm || 100, d = product.depth_cm || 100;
+          const item = { center: { x: 0, y: 0 }, rotation_degrees: 0, width_cm: w, depth_cm: d, height_cm: product.height_cm || defaultHeight(product), product };
+          host.replaceChildren(scene(`product-${product.id}`, { items: [item], label: `مجسم ${product.title}` }, () => el("p", { class: "hint" }, "متصفحك لا يدعم عرض المجسمات.")));
+        } }, "عرض المجسم"),
+        el("button", { type: "button", onclick: (event) => busy(event.target, async () => {
+          await api(`${API}/products/${product.id}/model/turn`, { method: "POST" });
+          await loadProducts();
+          if (state.result) await runDesign();
+          say("دار المجسم ربع دورة.", true);
+        }) }, "تدوير الواجهة"), host);
+    } else parts.push(el("small", {}, "لا مجسم لهذا المنتج بعد، ويظهر في الغرفة صندوقاً بمقاسه."));
+    if (running) parts.push(el("p", { class: "note" }, "يجري تحويل الصورة إلى مجسم. قد يستغرق ذلك دقائق على خادم بلا بطاقة رسوميات."));
+    else if (state.options.photo3d_configured) {
+      if (product.image_url) parts.push(el("button", { type: "button", onclick: (event) => busy(event.target, () => convertPhoto(product)) }, "ولّد مجسماً من صورة المنتج"));
+      parts.push(el("label", {}, "أو من صورة ترفعها", el("input", { type: "file", accept: "image/png,image/jpeg,image/webp", onchange: (event) => { const file = event.target.files[0]; if (file) busy(event.target, () => convertPhoto(product, file)); } })));
+    }
+    parts.push(el("label", {}, "ملف GLB من المورد", el("input", { type: "file", accept: ".glb,model/gltf-binary", onchange: (event) => {
+      const file = event.target.files[0];
+      if (file) busy(event.target, async () => {
+        const body = new FormData();
+        body.append("file", file);
+        await api(`${API}/products/${product.id}/model`, { method: "POST", body });
+        await loadProducts();
+        if (state.result) await runDesign();
+      });
+    } })));
+    return el("details", { class: "model3d", open: running || state.open3d === product.id, ontoggle: (event) => { if (event.target.open) state.open3d = product.id; else if (state.open3d === product.id) state.open3d = null; } }, el("summary", {}, "المجسم ثلاثي الأبعاد"), ...parts);
+  }
+  const defaultHeight = (product) => state.options.categories.find((item) => item.id === product.category)?.height_cm || 80;
+
   // --- products ----------------------------------------------------------
   const categoryLabel = (id) => state.options.categories.find((item) => item.id === id)?.label || id;
-  const money = (value) => `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+  // Isolated left-to-right, or Arabic text flips 240×95 into 95×240.
+  const ltr = (text) => `\u2066${text}\u2069`;
+  const money = (value) => ltr(`$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`);
   function facts(product) {
     const parts = [];
     if (product.price_max_usd !== null) parts.push(product.price_min_usd !== null && product.price_min_usd < product.price_max_usd ? `${money(product.price_min_usd)} إلى ${money(product.price_max_usd)}` : money(product.price_max_usd));
-    if (product.width_cm) parts.push(`${product.width_cm}×${product.depth_cm} سم`);
+    if (product.width_cm) parts.push(`${ltr(`${product.width_cm}×${product.depth_cm}`)} سم`);
     if (product.minimum_order) parts.push(`أقل طلب ${product.minimum_order}`);
     return parts.join("، ");
   }
   function origin(product) {
-    const day = product.retrieved_at.slice(0, 10);
-    if (product.source === "user_link") return `أدخلت بياناته بنفسك في ${day}`;
+    const day = ltr(product.retrieved_at.slice(0, 10));
+    if (product.source === "user_link") return `أضفته برابطه وراجعت بياناته في ${day}`;
     const size = product.size_source === "user_entered" ? "، والمقاس أدخلته أنت" : "";
     return `من Alibaba عبر SearchApi في ${day}${size}`;
   }
   const link = (product) => el("a", { href: product.url, target: "_blank", rel: "noopener noreferrer", dir: "auto" }, product.title);
   function drawProducts() {
+    state.products.forEach((product) => closeScene(`product-${product.id}`));
     const rows = state.products.map((product) => {
       let sizeForm = null;
       if (!product.width_cm) {
@@ -263,7 +364,7 @@
       const image = product.image_url ? el("img", { src: product.image_url, alt: "", loading: "lazy", referrerpolicy: "no-referrer" }) : el("div", { class: "noimg" });
       return el("div", { class: "product" }, image,
         el("div", {}, link(product), el("small", {}, `${categoryLabel(product.category)}${facts(product) ? `، ${facts(product)}` : ""}`),
-          product.supplier_name && el("small", { dir: "auto" }, product.supplier_name) || null, el("small", {}, origin(product)), sizeForm),
+          product.supplier_name && el("small", { dir: "auto" }, product.supplier_name) || null, el("small", {}, origin(product)), sizeForm, modelPanel(product)),
         el("button", { type: "button", class: "quiet", onclick: (event) => busy(event.target, async () => { await api(`${API}/products/${product.id}`, { method: "DELETE" }); await loadProducts(); }) }, "حذف"));
     });
     $("products").replaceChildren(...(rows.length ? rows : [el("p", {}, "لا توجد منتجات محفوظة بعد. يمكنك التصميم الآن بمقاسات مقترحة، وكل قطعة معها رابط بحث في Alibaba.")]));
@@ -364,7 +465,7 @@
     const alternatives = state.products.filter((product) => product.category === item.category && product.width_cm);
     const detail = item.product
       ? [link(item.product), el("small", {}, facts(item.product)), el("small", {}, origin(item.product))]
-      : [el("small", {}, `مقاس مقترح ${item.width_cm}×${item.depth_cm} سم، بلا منتج مرتبط.`),
+      : [el("small", {}, `مقاس مقترح ${ltr(`${item.width_cm}×${item.depth_cm}`)} سم، بلا منتج مرتبط.`),
         el("a", { href: item.search_url, target: "_blank", rel: "noopener noreferrer" }, "ابحث عنه في Alibaba")];
     const swap = alternatives.length > 1 ? el("label", {}, "المنتج", el("select", {
       onchange: (event) => { state.choices[`${room.id}:${item.slot}`] = event.target.value; busy($("design"), runDesign); },
@@ -373,12 +474,15 @@
   }
   function drawResult() {
     const result = state.result;
+    [...viewers.keys()].filter((key) => key.startsWith("room-")).forEach(closeScene);
     const rooms = result.rooms.map((room) => {
       const view = state.view[room.id] || "top";
       const pick = (name, label) => el("button", { type: "button", "aria-pressed": String(view === name), onclick: () => { state.view[room.id] = name; drawResult(); } }, label);
       return el("div", { class: "result-room" },
-        el("div", { class: "head" }, el("h3", {}, `${room.name} (${room.area_m2} م²)`), el("div", { class: "view" }, pick("top", "مسقط"), pick("volume", "مجسم"))),
-        el("div", { class: "drawing-box" }, view === "top" ? topView(room) : volumeView(room)),
+        el("div", { class: "head" }, el("h3", {}, `${room.name} (${room.area_m2} م²)`), el("div", { class: "view" }, pick("top", "مسقط"), pick("volume", "ثلاثي الأبعاد"))),
+        view === "top" ? el("div", { class: "drawing-box" }, topView(room))
+          : scene(`room-${room.id}`, { room, items: room.items, label: `${room.name} بثلاثة أبعاد` }, () => volumeView(room)),
+        view === "volume" && el("p", { class: "hint" }, "حرّك الغرفة بإصبعك وقرّبها بإصبعين. القطعة التي بلا مجسم تظهر صندوقاً بمقاسها، والمجسمات مولّدة أو من المورد كما هو مكتوب عند كل منتج.") || null,
         ...room.notes.map((note) => el("p", { class: "note" }, note)),
         el("ul", { class: "items" }, ...room.items.map((item) => itemRow(room, item))));
     });
@@ -409,9 +513,16 @@
   async function start() {
     state.options = await api(`${API}/options`);
     $("access").hidden = true;
-    $("fetch-pane").hidden = !state.options.marketplace_configured;
-    $("fetch-off").hidden = state.options.marketplace_configured;
-    $("product-category").replaceChildren(...state.options.categories.map((item) => el("option", { value: item.id }, item.label)));
+    const automatic = state.options.marketplace_configured, assistant = state.options.local_ai_configured;
+    $("fetch-pane").hidden = !automatic || assistant;
+    $("fetch-off").hidden = automatic || assistant;
+    $("assistant-form").hidden = !assistant;
+    $("assistant-off").hidden = assistant;
+    $("reader").hidden = !assistant;
+    $("assistant-hint").textContent = automatic
+      ? "يكتب الذكاء عبارات البحث ويختار الأنسب من النتائج. يستخدم رصيد خدمة SearchApi: حتى 4 طلبات لكل نوع قطعة."
+      : "يكتب الذكاء عبارات البحث لكل قطعة في غرفك. افتح ما يعجبك في Alibaba، ثم أضفه من «إضافة منتج برابطه».";
+    $("product-category").replaceChildren(el("option", { value: "" }, "اختر النوع"), ...state.options.categories.map((item) => el("option", { value: item.id }, item.label)));
     sizeHint();
     if (!state.manual.length) restore();
     if (!state.manual.length) addManual();
@@ -435,12 +546,44 @@
     event.preventDefault();
     const form = event.target, data = Object.fromEntries(new FormData(form)), payload = { url: data.url, title: data.title, category: data.category };
     for (const name of ["width_cm", "depth_cm", "height_cm", "price_usd", "minimum_order"]) if (data[name]) payload[name] = Number(data[name]);
-    busy(event.submitter, async () => { await api(`${API}/products`, { method: "POST", json: payload }); form.reset(); sizeHint(); await loadProducts(); say("حُفظ المنتج وسيدخل في التصميم إن ناسب الغرفة.", true); });
+    busy(event.submitter, async () => { await api(`${API}/products`, { method: "POST", json: payload }); form.reset(); $("read-note").hidden = true; sizeHint(); await loadProducts(); say("حُفظ المنتج وسيدخل في التصميم إن ناسب الغرفة.", true); });
   };
-  $("fetch").onclick = (event) => busy(event.target, async () => {
+  function neededCategories() {
     const types = new Set(currentRooms().map((room) => room.type));
     const categories = [...new Set(state.options.room_types.filter((type) => types.has(type.id)).flatMap((type) => type.categories))];
     if (!categories.length) throw new Error("أضف غرفة أولاً.");
+    return categories;
+  }
+  $("assistant-form").onsubmit = (event) => {
+    event.preventDefault();
+    busy(event.submitter, async () => {
+      const json = { wish: $("wish").value, categories: neededCategories() };
+      if ($("wish-price").value) json.price_max_usd = Number($("wish-price").value);
+      const result = await api(`${API}/assistant/search`, { method: "POST", json });
+      $("searches").replaceChildren(...result.searches.map((item) => el("li", {}, el("span"), el("div", {}, el("strong", {}, categoryLabel(item.category)), el("br"),
+        el("a", { href: item.url, target: "_blank", rel: "noopener noreferrer", dir: "ltr" }, item.query)))));
+      if (!result.fetched) return;
+      await loadProducts();
+      const missing = result.without_result.map(categoryLabel).join("، ");
+      say(`أُضيف ${result.products.length} منتج.${missing ? ` لم أجد: ${missing}.` : ""}`, !missing);
+    });
+  };
+  $("read-page").onclick = (event) => busy(event.target, async () => {
+    const form = $("product-form"), inputs = form.elements;
+    if (!inputs.url.reportValidity()) return;
+    if ($("page-text").value.trim().length < 20) { $("page-text").focus(); throw new Error("الصق نص صفحة المنتج أولاً."); }
+    const draft = await api(`${API}/assistant/read`, { method: "POST", json: { url: inputs.url.value, text: $("page-text").value } });
+    const names = { title: "الاسم", category: "النوع", width_cm: "العرض", depth_cm: "العمق", height_cm: "الارتفاع", price_usd: "السعر", minimum_order: "أقل كمية" };
+    // Clear old values: leftovers from another product must not look like this page's facts.
+    for (const name of Object.keys(names)) inputs[name].value = draft[name] ?? "";
+    sizeHint();
+    const missing = Object.keys(names).filter((name) => draft[name] === null).map((name) => names[name]).join("، ");
+    const found = [draft.price_text && `السعر في الصفحة: ${ltr(draft.price_text)}.`, draft.size_text && `المقاس في الصفحة: ${ltr(draft.size_text)}.`].filter(Boolean).join(" ");
+    $("read-note").textContent = `${found} ${missing ? `لم أجد بوضوح: ${missing}. أكملها من الصفحة.` : ""} راجع الخانات قبل الحفظ.`.trim();
+    $("read-note").hidden = false;
+  });
+  $("fetch").onclick = (event) => busy(event.target, async () => {
+    const categories = neededCategories();
     const json = { categories, style: $("fetch-style").value };
     if ($("fetch-price").value) json.price_max_usd = Number($("fetch-price").value);
     const result = await api(`${API}/products/fetch`, { method: "POST", json });

@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import struct
+import time
+from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from furniture_ai.api_entry import app
 from furniture_ai.studio import api as studio_api
 from furniture_ai.studio.contracts import SizeSource
+from furniture_ai.studio.local_ai import (
+    LocalAI,
+    LocalAISettings,
+    LocalAIUnavailable,
+    get_local_ai_settings,
+    ground_listing,
+)
 from furniture_ai.studio.marketplace import (
     MarketplaceClient,
     MarketplaceError,
@@ -17,6 +30,13 @@ from furniture_ai.studio.marketplace import (
     MarketplaceUnavailable,
     get_marketplace_settings,
     product_from_detail,
+)
+from furniture_ai.studio.photo3d import (
+    ModelFileError,
+    Photo3DSettings,
+    download_listing_photo,
+    get_photo3d_settings,
+    validate_glb,
 )
 from furniture_ai.studio.sizes import parse_size, size_from_attributes
 
@@ -206,3 +226,194 @@ def test_api_product_lifecycle_and_size_is_kept_on_refetch(
 def test_only_alibaba_product_links_are_accepted(url: str) -> None:
     payload = {"url": url, "title": "Sofa", "category": "sofa", "width_cm": 210, "depth_cm": 90}
     assert TestClient(app).post(f"{API}/products", json=payload).status_code == 422
+
+
+PAGE = """Nordic Fabric 3 Seater Sofa
+1 - 9 pieces
+$238.00
+10 - 49 pieces
+$219.00
+Min. order: 2 pieces
+Product size 2200*950*780mm
+Single package size 225X100X82 cm
+"""
+
+
+def answered(**changes: str) -> dict[str, str]:
+    return {
+        "title": "Nordic Fabric 3 Seater Sofa",
+        "price": "$238.00",
+        "minimum_order": "Min. order: 2 pieces",
+        "size": "2200*950*780mm",
+        "category": "sofa",
+        **changes,
+    }
+
+
+def local_ai(answer: object, seen: list[dict[str, Any]] | None = None) -> LocalAI:
+    def chat(body: dict[str, Any]) -> dict[str, Any]:
+        if seen is not None:
+            seen.append(body)
+        content = answer if isinstance(answer, str) else json.dumps(answer)
+        return {"choices": [{"message": {"content": content}}]}
+
+    return LocalAI(LocalAISettings(local_ai_model="test", _env_file=None), chat=chat)
+
+
+def test_page_reading_keeps_only_what_the_page_says() -> None:
+    draft = local_ai(answered()).read_listing(LINK, PAGE)
+    assert (draft.price_usd, draft.minimum_order) == (238, 2)
+    assert (draft.width_cm, draft.depth_cm, draft.height_cm) == (220, 95, 78)
+
+    invented = ground_listing(
+        LINK, PAGE, answered(title="Luxury Sofa", price="$1.00", size="240*95*80cm")
+    )
+    assert invented.title is invented.price_usd is invented.width_cm is None
+
+
+def test_page_reading_uses_small_buyer_price_and_ignores_the_carton() -> None:
+    draft = ground_listing(
+        LINK, PAGE, answered(price="$219.00", size="225X100X82 cm", category="other")
+    )
+    assert draft.price_usd == 238
+    assert draft.category is draft.size_text is draft.width_cm is None
+    riyal = ground_listing(LINK, "Sofa SAR 892.50 per piece", answered(price="SAR 892.50"))
+    assert riyal.price_usd == 238
+
+
+def test_local_model_search_phrases_and_ranking_are_bounded() -> None:
+    seen: list[dict[str, Any]] = []
+    phrases = local_ai({"sofa": 'beige "modern" sofa', "bed": "سرير"}, seen).plan_searches(
+        "كنبة بيج", ["sofa", "bed"]
+    )
+    assert phrases["sofa"] == "beige modern sofa"
+    assert phrases["bed"].isascii() and phrases["bed"]
+    assert seen[0]["response_format"]["type"] == "json_schema"
+    rows = [{"id": "11", "title": "leg"}, {"id": "22", "title": "sofa"}]
+    assert local_ai({"best": [1, 7, 1]}).rank("x", "sofa", rows) == ["22"]
+    with pytest.raises(LocalAIUnavailable):
+        local_ai("not json").rank("x", "sofa", rows)
+    with pytest.raises(LocalAIUnavailable):
+        LocalAI(LocalAISettings(local_ai_model="", _env_file=None))
+
+
+def test_local_model_picks_which_listings_are_fetched() -> None:
+    details: list[str] = []
+    other, wanted = "1601261155501", "1601261155502"
+
+    def transport(params: dict[str, str], key: str) -> dict[str, Any]:
+        if params["engine"] == "alibaba_search":
+            assert params["q"] == "beige sofa"
+            return {"organic_results": [{"product_id": other, "title": "leg"}, {"product_id": wanted}]}
+        details.append(params["product_id"])
+        return detail(params["product_id"])
+
+    result = MarketplaceClient(configured(), transport=transport).fetch(
+        ["sofa"], queries={"sofa": "beige sofa"}, rank=lambda category, rows: [rows[1]["id"]]
+    )
+    assert details == [wanted]
+    assert [product.id for product in result.products] == [wanted]
+
+
+def glb(document: dict[str, Any]) -> bytes:
+    text = json.dumps(document).encode()
+    text += b" " * (-len(text) % 4)
+    chunk = struct.pack("<I4s", len(text), b"JSON") + text
+    return struct.pack("<4sII", b"glTF", 2, 12 + len(chunk)) + chunk
+
+
+MESH = {"asset": {"version": "2.0"}, "meshes": [{"primitives": []}]}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"PK not a model at all, but long",
+        glb(MESH)[:-4],
+        glb({"asset": {}}),
+        glb({**MESH, "buffers": [{"uri": "https://example.com/a.bin"}]}),
+        glb({**MESH, "images": 3}),
+    ],
+)
+def test_bad_model_files_are_rejected(data: bytes) -> None:
+    with pytest.raises(ModelFileError):
+        validate_glb(data)
+
+
+@pytest.mark.parametrize(
+    "url", ["", "http://s.alicdn.com/a.jpg", "https://alicdn.com.evil.example/a.jpg"]
+)
+def test_only_listing_photos_are_downloaded(url: str) -> None:
+    with pytest.raises(ValueError, match="listing photo"):
+        download_listing_photo(url, 1000)
+
+
+def test_model_lifecycle(tmp_path: Path) -> None:
+    """Supplier file, turn, generation from a photo, and removal with the product."""
+    folder = tmp_path / "local3d"
+    settings = Photo3DSettings(local_3d_dir=folder, _env_file=None)
+    model = glb(MESH)
+    app.dependency_overrides[get_photo3d_settings] = lambda: settings
+    try:
+        with TestClient(app) as client:
+            base = f"{API}/products/1601261155503"
+            saved = client.post(
+                f"{API}/products",
+                json={
+                    "url": LINK, "title": "Test sofa", "category": "sofa",
+                    "width_cm": 220, "depth_cm": 95,
+                },
+            )
+            assert saved.status_code == 200
+            assert client.get(f"{base}/model").status_code == 404
+            assert client.post(f"{base}/photo3d").status_code == 503
+            assert client.post(f"{base}/model", files={"file": b"x"}).status_code == 422
+            sent = client.post(f"{base}/model", files={"file": model})
+            assert sent.json()["model_source"] == "supplier_file"
+            assert client.post(f"{base}/model/turn").json()["model_turn"] == 1
+            assert client.get(f"{base}/model").content == model
+
+            # A stand-in interpreter copies a ready model to the worker's output path.
+            (folder / "TripoSR" / "tsr").mkdir(parents=True)
+            (folder / "weights").mkdir()
+            (folder / "weights" / "model.ckpt").touch()
+            (folder / "ready.glb").write_bytes(model)
+            settings.python.parent.mkdir(parents=True)
+            settings.python.write_text(f'#!/bin/sh\ncp "{folder}/ready.glb" "$5"\n')
+            settings.python.chmod(0o755)
+            photo = BytesIO()
+            Image.new("RGB", (64, 64), "white").save(photo, "PNG")
+            files = {"image": ("a.png", photo.getvalue(), "image/png")}
+            assert client.post(f"{base}/photo3d", files=files).status_code == 202
+            deadline = time.monotonic() + 10
+            while (state := client.get(f"{base}/photo3d").json()["state"]) == "running":
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            assert state == "done"
+            product = client.get(f"{API}/products").json()[0]
+            assert (product["model_source"], product["model_turn"]) == ("photo_ai", 0)
+
+            assert client.delete(base).status_code == 204
+            assert client.get(f"{base}/model").status_code == 404
+    finally:
+        app.dependency_overrides.pop(get_photo3d_settings)
+
+
+def test_assistant_without_a_search_key_returns_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    ai = LocalAISettings(local_ai_model="test", _env_file=None)
+    app.dependency_overrides[get_local_ai_settings] = lambda: ai
+    app.dependency_overrides[get_marketplace_settings] = lambda: MarketplaceSettings(
+        searchapi_api_key=None, _env_file=None
+    )
+    monkeypatch.setattr(
+        studio_api.LocalAI, "plan_searches", lambda self, wish, keys: {"sofa": "beige sofa"}
+    )
+    try:
+        with TestClient(app) as client:
+            result = client.post(
+                f"{API}/assistant/search", json={"wish": "كنبة بيج", "categories": ["sofa"]}
+            ).json()
+    finally:
+        app.dependency_overrides.clear()
+    assert result["fetched"] is False and result["products"] == []
+    assert result["searches"][0]["url"].startswith("https://www.alibaba.com/")

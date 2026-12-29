@@ -1,8 +1,9 @@
 """Live Alibaba listings through SearchApi, a paid third-party search service.
 
-Alibaba's own Open Platform only exposes catalogues to approved applications, so
-it is not used here. Without a key this module does nothing: it never returns
-sample or generated products.
+Alibaba's terms do not allow robots to collect listings without its written
+permission, so this app never crawls the site itself. Alibaba's Open Platform only
+exposes catalogues to approved applications. Without a key this module does nothing:
+it never returns sample or generated products.
 """
 
 from __future__ import annotations
@@ -63,6 +64,8 @@ class MarketplaceError(RuntimeError):
 
 
 Transport = Callable[[dict[str, str], str], dict[str, Any]]
+# Orders search rows ({"id", "title"}) best first and returns their ids.
+Ranker = Callable[[str, list[dict[str, Any]]], list[str]]
 
 
 def _http_get(params: dict[str, str], key: str) -> dict[str, Any]:
@@ -92,8 +95,10 @@ def _http_get(params: dict[str, str], key: str) -> dict[str, Any]:
     return payload
 
 
-def search_page_url(category: str, width_cm: float | None = None) -> str:
-    query = CATEGORIES[category].search_query
+def search_page_url(
+    category: str, width_cm: float | None = None, *, query: str | None = None
+) -> str:
+    query = query or CATEGORIES[category].search_query
     if width_cm:
         query = f"{query} {round(width_cm)}cm"
     return f"https://www.alibaba.com/trade/search?SearchText={quote_plus(query)}"
@@ -185,10 +190,9 @@ class MarketplaceClient:
         self.lookups += 1
         return self._transport(params, self._key)
 
-    def search_ids(
-        self, category: str, *, style: str = "", price_max_usd: float | None = None
-    ) -> list[str]:
-        query = " ".join(f"{style} {CATEGORIES[category].search_query}".split())
+    def search(
+        self, category: str, query: str, *, price_max_usd: float | None = None
+    ) -> list[dict[str, Any]]:
         params = {"engine": "alibaba_search", "q": query[:200], "currency": "USD", "num": "20"}
         if price_max_usd is not None:
             params["price_max"] = f"{price_max_usd:g}"
@@ -198,8 +202,12 @@ class MarketplaceClient:
         ]
         # A home needs one or two of each piece, so low minimum orders go first.
         rows.sort(key=lambda row: _number(row.get("extracted_minimum_order")) or 1e9)
-        ids = (str(row.get("product_id", "")) for row in rows)
-        return list(dict.fromkeys(value for value in ids if value.isdigit()))
+        unique = {str(row.get("product_id", "")): row for row in reversed(rows)}
+        return [
+            {"id": key, "title": _text(row.get("title"), 200) or ""}
+            for key, row in reversed(unique.items())
+            if key.isdigit()
+        ]
 
     def detail(self, product_id: str, category: str) -> StudioProduct:
         payload = self._get(
@@ -208,7 +216,13 @@ class MarketplaceClient:
         return product_from_detail(payload, category)
 
     def fetch(
-        self, categories: list[str], *, style: str = "", price_max_usd: float | None = None
+        self,
+        categories: list[str],
+        *,
+        style: str = "",
+        price_max_usd: float | None = None,
+        queries: dict[str, str] | None = None,
+        rank: Ranker | None = None,
     ) -> ProductFetchResult:
         """Find one listing per category, preferring one that states its size."""
         products: list[StudioProduct] = []
@@ -217,12 +231,18 @@ class MarketplaceClient:
             unsized: StudioProduct | None = None
             chosen: StudioProduct | None = None
             try:
-                ids = self.search_ids(category, style=style, price_max_usd=price_max_usd)
+                query = (queries or {}).get(category) or " ".join(
+                    f"{style} {CATEGORIES[category].search_query}".split()
+                )
+                rows = self.search(category, query, price_max_usd=price_max_usd)
             except MarketplaceError:
                 if not products:
                     raise
                 without_result.append(category)
                 continue
+            ids = [row["id"] for row in rows]
+            if rank and rows:
+                ids = rank(category, rows)
             for product_id in ids[:_DETAILS_PER_CATEGORY]:
                 try:
                     product = self.detail(product_id, category)

@@ -131,6 +131,12 @@ class SizeSource(StrEnum):
     UNKNOWN = "unknown"
 
 
+class ModelSource(StrEnum):
+    # Generated from one photo: unseen sides are the model's guess.
+    PHOTO_AI = "photo_ai"
+    SUPPLIER_FILE = "supplier_file"
+
+
 class StudioProduct(_Strict):
     """A real listing, with where every important fact came from."""
 
@@ -152,6 +158,9 @@ class StudioProduct(_Strict):
     size_text: str | None = Field(default=None, max_length=200)
     source: ProductSource
     retrieved_at: str
+    model_source: ModelSource | None = None
+    # Quarter turns that make the model's front face away from the wall.
+    model_turn: int = Field(default=0, ge=0, le=3)
 
     _category = field_validator("category")(_known_category)
     _url = field_validator("url")(alibaba_url)
@@ -208,6 +217,63 @@ class ProductFetchResult(_Strict):
     products: list[StudioProduct]
     without_result: list[str]
     lookups_used: int
+
+
+class AssistantSearchRequest(_Strict):
+    wish: str = Field(min_length=2, max_length=500)
+    categories: list[str] = Field(min_length=1, max_length=len(CATEGORIES))
+    price_max_usd: float | None = Field(default=None, gt=0, le=1_000_000)
+
+    @field_validator("categories")
+    @classmethod
+    def known_unique(cls, values: list[str]) -> list[str]:
+        return list(dict.fromkeys(_known_category(value) for value in values))
+
+
+class SearchLink(_Strict):
+    category: str
+    query: str
+    url: str
+
+
+class AssistantSearchResult(_Strict):
+    searches: list[SearchLink]
+    # False when this server may not query listings itself; the links are then the result.
+    fetched: bool
+    products: list[StudioProduct] = Field(default_factory=list)
+    without_result: list[str] = Field(default_factory=list)
+
+
+class ListingReadRequest(_Strict):
+    url: str = Field(max_length=2000)
+    text: str = Field(min_length=20, max_length=300_000)
+
+    @field_validator("url")
+    @classmethod
+    def product_link(cls, value: str) -> str:
+        url = alibaba_url(value)
+        alibaba_product_id(url)
+        return url
+
+
+class ListingDraft(_Strict):
+    """What the page states, for the person to confirm. Missing facts stay empty."""
+
+    url: str
+    title: str | None = None
+    category: str | None = None
+    price_usd: float | None = None
+    price_text: str | None = None
+    minimum_order: int | None = None
+    width_cm: float | None = None
+    depth_cm: float | None = None
+    height_cm: float | None = None
+    size_text: str | None = None
+
+
+class Photo3DStatus(_Strict):
+    state: Literal["none", "running", "done", "failed"]
+    message: str | None = None
 
 
 class StudioDesignRequest(_Strict):

@@ -9,6 +9,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+# The riyal has been pegged to the dollar at this rate since 1986.
+SAR_PER_USD = 3.75
+
 Relation = Literal["wall", "opposite", "front", "side", "around", "beside_front", "center"]
 
 

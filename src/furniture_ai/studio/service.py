@@ -32,10 +32,14 @@ from furniture_ai.studio.contracts import (
 )
 from furniture_ai.studio.marketplace import search_page_url
 from furniture_ai.studio.planner import Option, RoomPlan, RoomPlanner, RoomSpace
-from furniture_ai.studio.programs import CATEGORIES, ROOM_LABELS_AR, ROOM_PROGRAMS, Slot
+from furniture_ai.studio.programs import (
+    CATEGORIES,
+    ROOM_LABELS_AR,
+    ROOM_PROGRAMS,
+    SAR_PER_USD,
+    Slot,
+)
 
-# The riyal has been pegged to the dollar at this rate since 1986.
-SAR_PER_USD = 3.75
 _ROOM_GAP_CM = 60
 
 
