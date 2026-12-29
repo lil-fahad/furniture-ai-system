@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from io import BytesIO
 
 import pytest
@@ -19,6 +20,7 @@ from furniture_ai.studio.plan_reader import extract_rooms
 from furniture_ai.studio.planner import Option, RoomPlanner, RoomSpace
 from furniture_ai.studio.programs import CATEGORIES, ROOM_LABELS_AR, ROOM_PROGRAMS
 from furniture_ai.studio.service import design_home
+from furniture_ai.studio.shopify_catalog import get_shopify_settings
 from furniture_ai.studio.sizes import plausible
 
 API = "/api/v2/studio"
@@ -26,8 +28,11 @@ DOOR = {"kind": "door", "wall": "bottom", "offset_cm": 30, "width_cm": 90}
 
 
 @pytest.fixture
-def client() -> TestClient:
-    return TestClient(app)
+def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    monkeypatch.setenv("SHOPIFY_CATALOG", "0")
+    get_shopify_settings.cache_clear()
+    yield TestClient(app)
+    get_shopify_settings.cache_clear()
 
 
 def product(product_id: str = "1600000001", **changes: object) -> StudioProduct:

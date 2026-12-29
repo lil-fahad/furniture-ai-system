@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from statistics import median
 
 from shapely.affinity import scale as scale_polygon
 from shapely.affinity import translate
@@ -130,6 +131,7 @@ def _options(
     products: dict[str, StudioProduct],
     choices: dict[str, str],
     cheapest_first: bool,
+    style: str,
 ) -> list[Option]:
     ideal = slot.sizes[0][0]
     matching = [
@@ -141,11 +143,15 @@ def _options(
     def price(product: StudioProduct) -> float:
         return product.price_max_usd if product.price_max_usd is not None else float("inf")
 
-    def rank(product: StudioProduct) -> tuple[float, float, str]:
-        difference = abs((product.width_cm or 0) - ideal)
-        if cheapest_first:
-            return price(product), difference, product.id
-        return difference, price(product), product.id
+    prices = [price(product) for product in matching if product.price_max_usd]
+    usual = median(prices) if prices else 1.0
+
+    def rank(product: StudioProduct) -> tuple[bool, float, str]:
+        off_style = bool(style) and product.style != style
+        # 15 cm away from the ideal length counts as much as paying the usual price again.
+        misfit = abs((product.width_cm or 0) - ideal) / 15
+        score = price(product) if cheapest_first else misfit + price(product) / usual
+        return off_style, score, product.id
 
     matching.sort(key=rank)
     # A choice for this exact piece wins over a choice for the whole category.
@@ -238,7 +244,9 @@ def _compose(
     for room in rooms:
         slots = ROOM_PROGRAMS[room.room_type]
         options = {
-            slot.key: _options(room.id, slot, products, request.choices, cheapest_first)
+            slot.key: _options(
+                room.id, slot, products, request.choices, cheapest_first, request.style
+            )
             for slot in slots
         }
         doors = [line for kind, line in room.openings if kind is OpeningKind.DOOR]

@@ -1,13 +1,24 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import UTC, datetime
 from functools import lru_cache
 from importlib import resources
 from io import BytesIO
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, RedirectResponse, Response
+from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
 from furniture_ai.config import Settings, get_settings
@@ -26,6 +37,11 @@ from furniture_ai.studio.contracts import (
     AlibabaConnection,
     AssistantSearchRequest,
     AssistantSearchResult,
+    CatalogSave,
+    InquiryList,
+    InquiryRequest,
+    InquirySend,
+    InquirySwitch,
     ListingDraft,
     ListingReadRequest,
     ModelSource,
@@ -33,14 +49,23 @@ from furniture_ai.studio.contracts import (
     ProductFetchRequest,
     ProductFetchResult,
     ProductLinkCreate,
+    ProductSearchResult,
     ProductSizeUpdate,
     ProductSource,
+    RoomPhotoStarted,
     SearchLink,
     SizeSource,
     StudioDesignRequest,
     StudioDesignResult,
     StudioProduct,
     alibaba_product_id,
+)
+from furniture_ai.studio.inquiries import (
+    InquiryLog,
+    InquirySettings,
+    deliver,
+    get_inquiry_settings,
+    prepare,
 )
 from furniture_ai.studio.local_ai import (
     LocalAI,
@@ -53,6 +78,7 @@ from furniture_ai.studio.marketplace import (
     MarketplaceError,
     MarketplaceSettings,
     MarketplaceUnavailable,
+    Ranker,
     get_marketplace_settings,
     search_page_url,
 )
@@ -66,8 +92,25 @@ from furniture_ai.studio.photo3d import (
     get_photo3d_settings,
 )
 from furniture_ai.studio.plan_reader import read_plan
-from furniture_ai.studio.programs import CATEGORIES, ROOM_LABELS_AR, ROOM_PROGRAMS
+from furniture_ai.studio.programs import CATEGORIES, ROOM_LABELS_AR, ROOM_PROGRAMS, STYLES
+from furniture_ai.studio.room_photo import (
+    SIZE as PHOTO_SIZE,
+)
+from furniture_ai.studio.room_photo import (
+    RoomPhotoJobs,
+    RoomPhotoSettings,
+    describe,
+    get_room_photo_settings,
+    product_sheet,
+)
 from furniture_ai.studio.service import design_home
+from furniture_ai.studio.shopify_catalog import (
+    ShopifyCatalog,
+    ShopifyCatalogSettings,
+    agent_profile,
+    get_shopify_settings,
+    refresh,
+)
 from furniture_ai.studio.sizes import plausible
 from furniture_ai.studio.store import ProductStore
 
@@ -75,14 +118,15 @@ _WEB_FILES = {
     "": ("index.html", "text/html; charset=utf-8"),
     "app.js": ("app.js", "text/javascript; charset=utf-8"),
     "three.bundle.js": ("three.bundle.js", "text/javascript; charset=utf-8"),
+    "furniture.js": ("furniture.js", "text/javascript; charset=utf-8"),
     "viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
     "styles.css": ("styles.css", "text/css; charset=utf-8"),
 }
 _WEB_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' blob:; "
-        "img-src 'self' blob: data: https://*.alicdn.com; base-uri 'none'; form-action 'none'; "
-        "frame-ancestors 'none'"
+        "img-src 'self' blob: data: https://*.alicdn.com https://cdn.shopify.com; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -128,6 +172,12 @@ def alibaba_callback(account: Account, code: str = "", state: str = "") -> Respo
     )
 
 
+@web_router.get("/studio/agent-profile.json")
+def published_agent_profile() -> dict[str, object]:
+    """Public by design: Shopify reads it to learn what this app asks for."""
+    return agent_profile()
+
+
 @web_router.get("/studio/{name:path}")
 def web_file(name: str) -> Response:
     if name not in _WEB_FILES:
@@ -150,17 +200,43 @@ def get_photo3d_jobs() -> Photo3DJobs:
     return Photo3DJobs()
 
 
+@lru_cache(maxsize=1)
+def get_room_photo_jobs() -> RoomPhotoJobs:
+    return RoomPhotoJobs()
+
+
 Store = Annotated[ProductStore, Depends(get_product_store)]
 Files = Annotated[ModelFiles, Depends(get_model_files)]
 Jobs = Annotated[Photo3DJobs, Depends(get_photo3d_jobs)]
 Marketplace = Annotated[MarketplaceSettings, Depends(get_marketplace_settings)]
 LocalModel = Annotated[LocalAISettings, Depends(get_local_ai_settings)]
+Shopify = Annotated[ShopifyCatalogSettings, Depends(get_shopify_settings)]
+Mailbox = Annotated[InquirySettings, Depends(get_inquiry_settings)]
+Pictures = Annotated[RoomPhotoSettings, Depends(get_room_photo_settings)]
+PictureJobs = Annotated[RoomPhotoJobs, Depends(get_room_photo_jobs)]
 Photo3D = Annotated[Photo3DSettings, Depends(get_photo3d_settings)]
+
+
+def get_catalog(settings: Shopify) -> ShopifyCatalog | None:
+    return ShopifyCatalog(settings) if settings.shopify_catalog else None
+
+
+def get_inquiry_log(settings: Annotated[Settings, Depends(get_settings)]) -> InquiryLog:
+    return InquiryLog(settings.database_path)
+
+
+Catalog = Annotated[ShopifyCatalog | None, Depends(get_catalog)]
+Inquiries = Annotated[InquiryLog, Depends(get_inquiry_log)]
 
 
 @router.get("/options")
 def options(
-    marketplace: Marketplace, local_model: LocalModel, photo3d: Photo3D, account: Account
+    marketplace: Marketplace,
+    local_model: LocalModel,
+    photo3d: Photo3D,
+    account: Account,
+    shopify: Shopify,
+    pictures: Pictures,
 ) -> dict[str, object]:
     connected = account.connected
     return {
@@ -168,7 +244,24 @@ def options(
         "alibaba_connected": connected,
         "local_ai_configured": local_model.configured,
         "photo3d_configured": photo3d.configured,
-        "marketplace_configured": connected or marketplace.configured,
+        "room_photo_configured": pictures.configured,
+        "shopify_catalog": shopify.shopify_catalog,
+        "searchapi_configured": marketplace.configured,
+        "marketplace_configured": (
+            connected or marketplace.configured or shopify.shopify_catalog
+        ),
+        "styles": [
+            {
+                "id": key,
+                "label": value.label_ar,
+                "wall": value.wall,
+                "floor": value.floor,
+                "textile": value.textile,
+                "wood": value.wood,
+                "metal": value.metal,
+            }
+            for key, value in STYLES.items()
+        ],
         "room_types": [
             {
                 "id": key,
@@ -210,8 +303,18 @@ async def plan_rooms(
 
 
 @router.get("/products", response_model=list[StudioProduct])
-def list_products(store: Store) -> list[StudioProduct]:
-    return store.list()
+def list_products(store: Store, catalog: Catalog) -> list[StudioProduct]:
+    return _current(store, catalog)
+
+
+def _current(store: ProductStore, catalog: ShopifyCatalog | None) -> list[StudioProduct]:
+    """Saved products, with catalogue prices renewed when they are too old to show."""
+    saved = store.list()
+    current = refresh(saved, catalog)
+    for before, after in zip(saved, current, strict=True):
+        if after != before:
+            store.save(after)
+    return current
 
 
 @router.post("/products", response_model=StudioProduct)
@@ -262,9 +365,46 @@ def _save_fetched(products: list[StudioProduct], store: ProductStore) -> list[St
     return kept
 
 
-def _catalog(account: AlibabaAccount, marketplace: MarketplaceSettings) -> MarketplaceClient:
-    """Alibaba's own API when connected, otherwise SearchApi."""
-    return AlibabaClient(account) if account.connected else MarketplaceClient(marketplace)
+def _search_products(
+    categories: list[str],
+    account: AlibabaAccount,
+    marketplace: MarketplaceSettings,
+    catalog: ShopifyCatalog | None,
+    *,
+    paid: bool = True,
+    style: str = "",
+    price_max_usd: float | None = None,
+    queries: dict[str, str] | None = None,
+    rank: Ranker | None = None,
+) -> ProductFetchResult:
+    """Alibaba first where the owner has access, then Shopify's catalogue for what is left."""
+    sources: list[MarketplaceClient | ShopifyCatalog] = []
+    if account.connected:
+        sources.append(AlibabaClient(account))
+    elif marketplace.configured and paid:
+        sources.append(MarketplaceClient(marketplace))
+    if catalog:
+        sources.append(catalog)
+    if not sources:
+        raise MarketplaceUnavailable("No product search is configured")
+    products: list[StudioProduct] = []
+    missing, lookups = categories, 0
+    failure: MarketplaceError | MarketplaceUnavailable | None = None
+    for source in sources:
+        if not missing:
+            break
+        try:
+            result = source.fetch(
+                missing, style=style, price_max_usd=price_max_usd, queries=queries, rank=rank
+            )
+        except (MarketplaceError, MarketplaceUnavailable) as exc:
+            failure = exc
+            continue
+        products += result.products
+        missing, lookups = result.without_result, lookups + result.lookups_used
+    if failure and not products:
+        raise failure
+    return ProductFetchResult(products=products, without_result=missing, lookups_used=lookups)
 
 
 @router.post("/alibaba/connect", response_model=AlibabaConnection)
@@ -297,17 +437,58 @@ def disconnect_alibaba(account: Account) -> Response:
 
 @router.post("/products/fetch", response_model=ProductFetchResult)
 def fetch_products(
-    request: ProductFetchRequest, store: Store, marketplace: Marketplace, account: Account
+    request: ProductFetchRequest,
+    store: Store,
+    marketplace: Marketplace,
+    account: Account,
+    catalog: Catalog,
 ) -> ProductFetchResult:
     try:
-        result = _catalog(account, marketplace).fetch(
-            request.categories, style=request.style, price_max_usd=request.price_max_usd
+        result = _search_products(
+            request.categories,
+            account,
+            marketplace,
+            catalog,
+            paid=not request.automatic,
+            style=request.style,
+            price_max_usd=request.price_max_usd,
         )
     except MarketplaceUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except MarketplaceError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return result.model_copy(update={"products": _save_fetched(result.products, store)})
+
+
+@router.get("/search", response_model=ProductSearchResult)
+def search_products(
+    catalog: Catalog,
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    category: str,
+    price_max_usd: Annotated[float | None, Query(gt=0, le=1_000_000)] = None,
+) -> ProductSearchResult:
+    """The search tool by itself: words in, structured products out. Nothing is saved."""
+    if category not in CATEGORIES:
+        raise HTTPException(status_code=422, detail="Unknown category")
+    if catalog is None:
+        raise HTTPException(status_code=503, detail="No product search is configured")
+    try:
+        products = catalog.search(q, category, price_max_usd=price_max_usd)
+    except MarketplaceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return ProductSearchResult(query=q, category=category, products=products)
+
+
+@router.post("/products/catalog", response_model=StudioProduct)
+def save_search_result(request: CatalogSave, store: Store, catalog: Catalog) -> StudioProduct:
+    """Save one search result, read again from the catalogue rather than from the browser."""
+    if catalog is None:
+        raise HTTPException(status_code=503, detail="No product search is configured")
+    try:
+        product = catalog.one(request.product_id, request.category, request.style or None)
+    except MarketplaceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return _save_fetched([product], store)[0]
 
 
 @router.post("/products/{product_id}/size", response_model=StudioProduct)
@@ -337,6 +518,7 @@ def assistant_search(
     marketplace: Marketplace,
     local_model: LocalModel,
     account: Account,
+    catalog: Catalog,
 ) -> AssistantSearchResult:
     """The local model writes the searches and, where allowed, picks the listings."""
 
@@ -354,10 +536,13 @@ def assistant_search(
             SearchLink(category=key, query=query, url=search_page_url(key, query=query))
             for key, query in queries.items()
         ]
-        if not (account.connected or marketplace.configured):
+        if not (account.connected or marketplace.configured or catalog):
             return AssistantSearchResult(searches=searches, fetched=False)
-        result = _catalog(account, marketplace).fetch(
+        result = _search_products(
             request.categories,
+            account,
+            marketplace,
+            catalog,
             queries=queries,
             price_max_usd=request.price_max_usd,
             rank=pick,
@@ -475,8 +660,125 @@ async def start_photo3d(
 
 
 @router.post("/design", response_model=StudioDesignResult)
-def design(request: StudioDesignRequest, store: Store) -> StudioDesignResult:
+def design(
+    request: StudioDesignRequest, store: Store, catalog: Catalog
+) -> StudioDesignResult:
     try:
-        return design_home(request, store.list())
+        return design_home(request, _current(store, catalog))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _inquiry_list(log: InquiryLog, mailbox: InquirySettings) -> InquiryList:
+    return InquiryList(
+        mailbox_configured=mailbox.configured,
+        automatic=log.automatic,
+        daily_limit=mailbox.supplier_daily_limit,
+        items=log.list(),
+    )
+
+
+@router.get("/inquiries", response_model=InquiryList)
+def list_inquiries(log: Inquiries, mailbox: Mailbox) -> InquiryList:
+    return _inquiry_list(log, mailbox)
+
+
+@router.post("/inquiries", response_model=InquiryList)
+def ask_suppliers(
+    request: InquiryRequest,
+    background: BackgroundTasks,
+    store: Store,
+    log: Inquiries,
+    mailbox: Mailbox,
+    shopify: Shopify,
+) -> InquiryList:
+    """Write to the shops of the chosen products; sends by itself when the owner allows it."""
+    wanted = []
+    for item in request.items:
+        product = store.get(item.product_id)
+        if product is not None:
+            wanted.append((product, item.quantity))
+    for inquiry in prepare(wanted, log, mailbox.supplier_from_name, shopify.shopify_ship_to):
+        if mailbox.configured and log.automatic:
+            background.add_task(deliver, inquiry.supplier, log, mailbox, automatic=True)
+    return _inquiry_list(log, mailbox)
+
+
+@router.post("/inquiries/automatic", response_model=InquiryList)
+def switch_inquiries(request: InquirySwitch, log: Inquiries, mailbox: Mailbox) -> InquiryList:
+    log.set_automatic(request.automatic)
+    return _inquiry_list(log, mailbox)
+
+
+@router.post("/inquiries/send", response_model=InquiryList)
+def send_inquiry(request: InquirySend, log: Inquiries, mailbox: Mailbox) -> InquiryList:
+    """The person presses send for one shop."""
+    if not mailbox.configured:
+        raise HTTPException(status_code=503, detail="No mailbox is configured")
+    if deliver(request.supplier, log, mailbox, automatic=False) is None:
+        raise HTTPException(status_code=409, detail="This message cannot be sent now")
+    return _inquiry_list(log, mailbox)
+
+
+@router.post("/room-photo", response_model=RoomPhotoStarted, status_code=202)
+async def start_room_photo(
+    settings: Annotated[Settings, Depends(get_settings)],
+    pictures: Pictures,
+    jobs: PictureJobs,
+    store: Store,
+    view: Annotated[UploadFile, File()],
+    room_type: Annotated[str, Form()],
+    style: Annotated[str, Form(max_length=40)] = "",
+    product_ids: Annotated[str, Form(max_length=2000)] = "",
+) -> RoomPhotoStarted:
+    """Draw the app's 3D view as a photograph, with the chosen products as reference."""
+    if not pictures.configured:
+        raise HTTPException(status_code=503, detail="The room picture model is not installed")
+    if room_type not in ROOM_PROGRAMS:
+        raise HTTPException(status_code=422, detail="Unknown room type")
+    data = await view.read(settings.max_upload_bytes + 1)
+    try:
+        layout = await run_in_threadpool(load_validated_image, data, view.content_type, settings)
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    layout.resize(PHOTO_SIZE).save(plain := BytesIO(), "PNG")
+
+    def photos() -> tuple[list[tuple[str, int]], list[Image.Image]]:
+        pieces, found = [], []
+        # An id is repeated for every piece of that product in the room.
+        for product_id, count in list(Counter(product_ids.split(",")).items())[:6]:
+            product = store.get(product_id)
+            if product is None or not product.image_url:
+                continue
+            try:
+                raw, media_type = download_listing_photo(
+                    product.image_url, settings.max_upload_bytes
+                )
+                found.append(load_validated_image(raw, media_type, settings))
+            except ValueError:
+                # A missing photo only costs likeness for that one piece.
+                continue
+            pieces.append((product.category, count))
+        return pieces, found
+
+    pieces, found = await run_in_threadpool(photos)
+    key = jobs.start(
+        plain.getvalue(),
+        product_sheet(found) if found else None,
+        describe(room_type, style, pieces),
+        pictures,
+    )
+    return RoomPhotoStarted(id=key)
+
+
+@router.get("/room-photo/{key}", response_model=Photo3DStatus)
+def room_photo_status(key: str, jobs: PictureJobs) -> Photo3DStatus:
+    return jobs.status(key)
+
+
+@router.get("/room-photo/{key}/image")
+def room_photo_image(key: str, jobs: PictureJobs) -> Response:
+    picture = jobs.picture(key)
+    if picture is None:
+        raise HTTPException(status_code=404, detail="This room picture is not ready")
+    return Response(picture, media_type="image/jpeg", headers={"Cache-Control": "no-store"})

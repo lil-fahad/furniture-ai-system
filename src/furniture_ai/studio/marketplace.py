@@ -28,7 +28,7 @@ from furniture_ai.studio.contracts import (
     alibaba_product_id,
     alibaba_url,
 )
-from furniture_ai.studio.programs import CATEGORIES
+from furniture_ai.studio.programs import CATEGORIES, search_words
 from furniture_ai.studio.sizes import size_from_attributes
 
 _ENDPOINT = "https://www.searchapi.io/api/v1/search"
@@ -231,9 +231,7 @@ class MarketplaceClient:
             unsized: StudioProduct | None = None
             chosen: StudioProduct | None = None
             try:
-                query = (queries or {}).get(category) or " ".join(
-                    f"{style} {CATEGORIES[category].search_query}".split()
-                )
+                query = (queries or {}).get(category) or search_words(category, style)
                 rows = self.search(category, query, price_max_usd=price_max_usd)
             except MarketplaceError:
                 if not products:

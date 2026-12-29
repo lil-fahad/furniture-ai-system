@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -17,7 +18,7 @@ from urllib.request import HTTPRedirectHandler, build_opener
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from furniture_ai.studio.contracts import Photo3DStatus
+from furniture_ai.studio.contracts import PRODUCT_ID, Photo3DStatus
 
 MAX_MODEL_BYTES = 40 * 1024 * 1024
 WORKER = Path(__file__).with_name("photo3d_worker.py")
@@ -85,7 +86,7 @@ class ModelFiles:
         self.root = root
 
     def path(self, product_id: str) -> Path:
-        if not product_id.isdigit():
+        if not re.fullmatch(PRODUCT_ID, product_id):
             raise ValueError("Unknown product")
         return self.root / f"{product_id}.glb"
 
@@ -109,7 +110,9 @@ class _NoRedirect(HTTPRedirectHandler):
 def download_listing_photo(url: str, limit: int) -> tuple[bytes, str]:
     """Fetch the one photo the marketplace result already points to."""
     host = (urlsplit(url).hostname or "").lower()
-    if urlsplit(url).scheme != "https" or not host.endswith(".alicdn.com"):
+    if urlsplit(url).scheme != "https" or not (
+        host == "cdn.shopify.com" or host.endswith(".alicdn.com")
+    ):
         raise ValueError("The product has no usable listing photo")
     try:
         with build_opener(_NoRedirect).open(url, timeout=30) as response:

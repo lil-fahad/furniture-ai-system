@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 
@@ -105,3 +106,114 @@ def size_from_attributes(
 def names_other_part(text: str) -> bool:
     """True when nearby words tie a size to the carton or a component."""
     return _NOT_PRODUCT.search(text.lower()) is not None
+
+
+# --- free text, as shops write it -------------------------------------------
+_WORDS = {
+    "l": "l", "length": "l", "long": "l", "الطول": "l",
+    "w": "w", "width": "w", "wide": "w", "العرض": "w",
+    "d": "d", "depth": "d", "deep": "d", "العمق": "d",
+    "h": "h", "height": "h", "high": "h", "tall": "h", "الارتفاع": "h",
+}
+_NAME = "|".join(sorted(_WORDS, key=len, reverse=True))
+_MEASURE = r"millimeters?|centimeters?|inch(?:es)?|mm|cm|in|سم|\"|m(?![a-z])"
+_PART = (
+    rf"(?:({_NAME})\s*[:=]?\s*)?({_NUMBER})\s*(?:({_MEASURE})(?![a-wyz]))?"
+    rf"\s*\(?(?:({_NAME})(?![a-wyz]))?\)?"
+)
+_FREE_TRIPLE = re.compile(rf"(?<![\d.a-z]){_PART}\s*x\s*{_PART}\s*x\s*{_PART}")
+_NAMED_SIDE = re.compile(
+    rf"^\W*(?:overall|total|product)?\s*(width|length|depth|height|العرض|الطول|العمق|الارتفاع)"
+    rf"\s*[:=-]\s*({_NUMBER})\s*({_MEASURE})"
+)
+
+
+def _factor(unit: str) -> float:
+    return 1.0 if unit == "سم" else _UNITS[unit]
+
+
+def _footprint(
+    sides: tuple[float, float], height: float | None, category: str, raw: str
+) -> ParsedSize | None:
+    small, large = sorted(sides)
+    narrow_first = CATEGORIES[category].short_side_is_width
+    width, depth = (small, large) if narrow_first else (large, small)
+    if not plausible(category, width, depth) or (height is not None and not 5 <= height <= 320):
+        return None
+    return ParsedSize(
+        round(width, 1), round(depth, 1), round(height, 1) if height else None, raw.strip()[:200]
+    )
+
+
+def _triples(line: str, category: str) -> list[ParsedSize]:
+    found = []
+    for match in _FREE_TRIPLE.finditer(line):
+        # "3 seater" describes the sofa; "seat" describes a part of it.
+        before = line[max(0, match.start() - 40):match.start()]
+        if names_other_part(re.sub(r"seaters?", "", before)):
+            continue
+        groups = match.groups()
+        units = [groups[i] for i in (2, 6, 10)]
+        if units[2] is None:
+            continue
+        values = [
+            float(groups[i]) * _factor(unit or units[2])
+            for i, unit in zip((1, 5, 9), units, strict=True)
+        ]
+        names = [_WORDS.get(groups[i] or groups[i + 3] or "") for i in (0, 4, 8)]
+        if any(names) and (names.count("h") != 1 or len(set(names)) != 3):
+            continue
+        height = values.pop(names.index("h") if "h" in names else 2)
+        size = _footprint((values[0], values[1]), height, category, match.group(0))
+        if size:
+            found.append(size)
+    return found
+
+
+def size_from_text(title: str, description: str, category: str) -> ParsedSize | None:
+    """The one size a shop page states. Several different sizes means the buyer must pick."""
+
+    def lines(text: str) -> list[str]:
+        text = html.unescape(re.sub(r"<[^>]+>", "\n", text)).lower()
+        text = re.sub(r"[″”“]|\'\'", '"', text)
+        text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", re.sub(r"[×*]", "x", text))
+        return [" ".join(line.split()) for line in re.split(r"[\n;•|]", text) if line.strip()]
+
+    in_title = [size for line in lines(title) for size in _triples(line, category)]
+    body = lines(description)
+    everywhere = in_title or [size for line in body for size in _triples(line, category)]
+    if not everywhere:
+        sides: dict[str, set[float]] = {}
+        for line in body:
+            match = _NAMED_SIDE.match(line)
+            if match:
+                name = _WORDS[match.group(1)]
+                sides.setdefault(name, set()).add(
+                    float(match.group(2)) * _factor(match.group(3))
+                )
+        if any(len(values) > 1 for values in sides.values()):
+            return None
+        single = {name: values.pop() for name, values in sides.items()}
+        height = single.pop("h", None)
+        if len(single) != 2:
+            return None
+        first, second = single.values()
+        raw = f"{first:g} x {second:g} cm"
+        return _footprint((first, second), height, category, raw)
+
+    def same(a: ParsedSize, b: ParsedSize) -> bool:
+        # The same size repeated in inches and centimetres differs by rounding.
+        return abs(a.width_cm - b.width_cm) <= 3 and abs(a.depth_cm - b.depth_cm) <= 3
+
+    if all(same(everywhere[0], other) for other in everywhere):
+        return everywhere[0]
+    # The variant on sale often names its own length, such as "180cm".
+    stated = {
+        round(float(number) * _factor(unit))
+        for line in lines(title)
+        for number, unit in re.findall(rf"({_NUMBER})\s*({_MEASURE})", line)
+    }
+    named = [size for size in everywhere if any(abs(size.width_cm - s) <= 2 for s in stated)]
+    if named and all(same(named[0], other) for other in named):
+        return named[0]
+    return None

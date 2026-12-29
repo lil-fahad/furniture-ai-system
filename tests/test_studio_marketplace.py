@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import struct
 import time
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,7 @@ from PIL import Image
 
 from furniture_ai.api_entry import app
 from furniture_ai.studio import api as studio_api
+from furniture_ai.studio import inquiries as mail
 from furniture_ai.studio.alibaba_api import (
     AlibabaAccount,
     AlibabaClient,
@@ -23,7 +27,15 @@ from furniture_ai.studio.alibaba_api import (
     get_alibaba_settings,
     sign,
 )
-from furniture_ai.studio.contracts import SizeSource
+from furniture_ai.studio.contracts import InquiryState, SizeSource, StudioProduct
+from furniture_ai.studio.inquiries import (
+    InquiryLog,
+    InquirySettings,
+    deliver,
+    find_address,
+    get_inquiry_settings,
+    prepare,
+)
 from furniture_ai.studio.local_ai import (
     LocalAI,
     LocalAISettings,
@@ -46,9 +58,35 @@ from furniture_ai.studio.photo3d import (
     get_photo3d_settings,
     validate_glb,
 )
-from furniture_ai.studio.sizes import parse_size, size_from_attributes
+from furniture_ai.studio.room_photo import (
+    SHEET,
+    SIZE,
+    RoomPhotoJobs,
+    RoomPhotoSettings,
+    describe,
+    get_room_photo_settings,
+    product_sheet,
+)
+from furniture_ai.studio.shopify_catalog import (
+    ShopifyCatalog,
+    ShopifyCatalogSettings,
+    get_shopify_settings,
+    refresh,
+)
+from furniture_ai.studio.sizes import parse_size, size_from_attributes, size_from_text
 
 API = "/api/v2/studio"
+
+
+@pytest.fixture(autouse=True)
+def no_live_catalogue(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("SHOPIFY_CATALOG", "0")
+    get_shopify_settings.cache_clear()
+    yield
+    get_shopify_settings.cache_clear()
+    app.dependency_overrides.clear()
+
+
 LINK = "https://www.alibaba.com/product-detail/Some-Sofa_1601261155503.html"
 
 
@@ -209,6 +247,7 @@ def test_api_product_lifecycle_and_size_is_kept_on_refetch(
             return MarketplaceClient(configured(), transport=transport).fetch(["sofa"])
 
     monkeypatch.setattr(studio_api, "MarketplaceClient", Refetch)
+    app.dependency_overrides[get_marketplace_settings] = configured
     fetched = client.post(f"{API}/products/fetch", json={"categories": ["sofa"]}).json()
     assert fetched["products"][0]["width_cm"] == 210
     assert fetched["products"][0]["price_max_usd"] == 220
@@ -587,3 +626,329 @@ def test_pasted_address_must_hold_a_code() -> None:
     assert code_from_address(" 3_500102_Jx ") == "3_500102_Jx"
     with pytest.raises(ValueError, match="authorization code"):
         code_from_address("https://home.example/studio/alibaba/callback?error=denied")
+
+
+# --- Shopify catalogue: payloads follow its documented search response -----------------
+
+
+def listing(key: str = "5TZnRwt5oBg2qZ", **changes: Any) -> dict[str, Any]:
+    variant = {
+        "id": "gid://shopify/ProductVariant/1",
+        "title": "Beige",
+        "url": "https://www.shop.example/products/sofa?variant=1&_gsid=abc&utm_source=shopify",
+        "price": {"amount": 283400, "currency": "SAR"},
+        "seller": {"name": "Shop", "url": "https://www.shop.example"},
+    }
+    image = {"type": "image", "url": "https://cdn.shopify.com/s/files/1/a.png?v=2"}
+    entry = {
+        "id": f"gid://shopify/p/{key}",
+        "title": "Linen sofa",
+        "description": {"plain": "<p>Size: 250 × 90 × 85 cm</p>"},
+        "media": [image],
+        "variants": [variant | changes.pop("variant", {})],
+    }
+    return entry | changes
+
+
+def shop_catalog(*entries: dict[str, Any], calls: list[Any] | None = None) -> ShopifyCatalog:
+    def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if calls is not None:
+            calls.append((tool, arguments))
+        wanted = arguments.get("ids")
+        return {"products": [e for e in entries if wanted is None or e["id"] in wanted]}
+
+    return ShopifyCatalog(ShopifyCatalogSettings(_env_file=None, shopify_catalog=True), call=call)
+
+
+@pytest.mark.parametrize(
+    ("title", "description", "category", "expected"),
+    [
+        ("Sofa 250x90x85 cm - Beige", "", "sofa", (250, 90, 85)),
+        ("Sofa", '<li>75.2" L x 30.3" W x 33.9" H</li>', "sofa", (191, 77, 86.1)),
+        ("Sofa", "Size: 191 x 77 x 86 cm (75.2 x 30.3 x 33.9 inch)", "sofa", (191, 77, 86)),
+        ("Bed", "Overall: 82.1 x 77.6 x 46.5 inches", "bed", (197.1, 208.5, 118.1)),
+        ("Sofa", "Width: 220 cm\nDepth: 95 cm\nHeight: 80 cm", "sofa", (220, 95, 80)),
+        ("كنبة", "العرض: 220 سم\nالعمق: 95 سم\nالارتفاع: 80 سم", "sofa", (220, 95, 80)),
+        ("TV stand 180cm", "150x40x50 cm\n180x40x50 cm", "tv_stand", (180, 40, 50)),
+        ("TV stand", "150x40x50 cm\n180x40x50 cm", "tv_stand", None),
+        ("Sofa", "Carton size: 200 x 90 x 60 cm", "sofa", None),
+        ("3 seater sofa", "Seat size: 180 x 66 x 45 cm", "sofa", None),
+        ("Sofa", "250 x 90 x 85", "sofa", None),
+    ],
+)
+def test_size_from_shop_text(
+    title: str, description: str, category: str, expected: tuple[float, float, float] | None
+) -> None:
+    size = size_from_text(title, description, category)
+    actual = (size.width_cm, size.depth_cm, size.height_cm) if size else None
+    assert actual == (pytest.approx(expected, abs=0.1) if expected else None)
+
+
+def test_catalogue_listing_keeps_its_source_price_and_link() -> None:
+    calls: list[Any] = []
+    [found] = shop_catalog(listing(), calls=calls).search("beige sofa", "sofa")
+    assert calls[0][1]["filters"]["ships_to"] == {"country": "SA"}
+    assert found.id == "shopify-5TZnRwt5oBg2qZ"
+    assert (found.price_text, found.price_max_usd) == ("2,834.00 SAR", 755.73)
+    assert (found.width_cm, found.depth_cm) == (250, 90)
+    assert found.url.endswith("&_gsid=abc&utm_source=shopify")
+    assert found.source == "shopify_catalog"
+    assert found.image_url == "https://cdn.shopify.com/s/files/1/a.png?v=2&width=800"
+
+
+def test_unpegged_currency_is_shown_but_not_converted() -> None:
+    entry = listing(variant={"price": {"amount": 1599900, "currency": "INR"}})
+    [found] = shop_catalog(entry).search("sofa", "sofa")
+    assert (found.price_text, found.price_max_usd) == ("15,999.00 INR", None)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        listing(title="Sofa slipcover"),
+        listing(title="L-shape sofa"),
+        listing(title="Dining chair"),
+        listing(variant={"price": {"amount": 4692, "currency": "USD"}}),
+        listing(variant={"url": "http://shop.example/x"}),
+        listing(variant={"url": "https://127.0.0.1/x"}),
+        listing(id="gid://shopify/p/../../x"),
+    ],
+)
+def test_unsuitable_catalogue_results_are_left_out(entry: dict[str, Any]) -> None:
+    assert shop_catalog(entry).search("sofa", "sofa") == []
+
+
+def aged(product: StudioProduct, **age: int) -> StudioProduct:
+    then = datetime.now(UTC) - timedelta(**age)
+    return product.model_copy(update={"retrieved_at": then.isoformat(timespec="seconds")})
+
+
+def test_old_prices_are_renewed_or_removed() -> None:
+    [found] = shop_catalog(listing()).search("sofa", "sofa")
+    calls: list[Any] = []
+    cheaper = listing(variant={"price": {"amount": 200000, "currency": "SAR"}})
+    assert refresh([found], shop_catalog(cheaper, calls=calls)) == [found]
+    assert calls == []
+    mine = aged(found, minutes=11).model_copy(
+        update={"width_cm": 240, "size_source": SizeSource.USER, "model_turn": 2}
+    )
+    [renewed] = refresh([mine], shop_catalog(cheaper))
+    assert renewed.price_text == "2,000.00 SAR"
+    assert (renewed.width_cm, renewed.model_turn) == (240, 2)
+    [gone] = refresh([aged(found, minutes=11)], shop_catalog())
+    assert (gone.price_text, gone.price_max_usd, gone.title) == (None, None, "Linen sofa")
+    [dayold] = refresh([aged(found, hours=25)], None)
+    assert (dayold.title, dayold.image_url, dayold.width_cm) == ("كنبة", None, 250)
+
+
+def test_search_tool_answers_and_saves_only_on_request() -> None:
+    client = TestClient(app)
+    query = {"q": "beige sofa", "category": "sofa"}
+    assert client.get(f"{API}/search", params=query).status_code == 503
+    app.dependency_overrides[studio_api.get_catalog] = lambda: shop_catalog(listing())
+    [found] = client.get(f"{API}/search", params=query).json()["products"]
+    assert found["supplier_name"] == "Shop"
+    assert client.get(f"{API}/products").json() == []
+    chosen = {"product_id": found["id"], "category": "sofa", "style": "japandi"}
+    saved = client.post(f"{API}/products/catalog", json=chosen).json()
+    assert saved["style"] == "japandi"
+    room = {"id": "a", "room_type": "living_room", "width_cm": 550, "length_cm": 450}
+    design = client.post(f"{API}/design", json={"manual_rooms": [room], "style": "japandi"})
+    assert design.json()["purchase"][0]["product"]["id"] == found["id"]
+    assert client.delete(f"{API}/products/{found['id']}").status_code == 204
+
+
+def test_automatic_search_never_spends_paid_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    def paid(*_: Any) -> None:
+        raise AssertionError("SearchApi must not be used")
+
+    monkeypatch.setattr(studio_api, "MarketplaceClient", paid)
+    app.dependency_overrides[get_marketplace_settings] = configured
+    app.dependency_overrides[studio_api.get_catalog] = lambda: shop_catalog(listing())
+    body = {"categories": ["sofa", "bed"], "style": "modern_warm", "automatic": True}
+    result = TestClient(app).post(f"{API}/products/fetch", json=body).json()
+    assert [p["style"] for p in result["products"]] == ["modern_warm"]
+    assert result["without_result"] == ["bed"]
+
+
+# --- supplier messages: no test opens a connection ------------------------------------
+
+
+def mailbox(**changes: Any) -> InquirySettings:
+    values = {
+        "supplier_smtp_host": "smtp.test", "supplier_smtp_user": "me@home.test",
+        "supplier_smtp_password": "secret", "supplier_from_name": "Buyer",
+    }
+    return InquirySettings(_env_file=None, **(values | changes))
+
+
+def sofa(host: str = "www.shop.example", key: str = "5TZnRwt5oBg2qZ") -> StudioProduct:
+    seller = {"seller": {"name": host, "url": f"https://{host}"}}
+    return shop_catalog(listing(key, variant=seller)).search("sofa", "sofa")[0]
+
+
+def test_each_shop_gets_one_message_with_only_known_facts(tmp_path: Path) -> None:
+    log, sent = InquiryLog(tmp_path / "i.sqlite3"), []
+    wanted = [(sofa(), 1), (sofa(key="AAAAAAAA"), 2)]
+    [ready] = prepare(wanted, log, "Buyer", "SA", find=lambda _: "sales@shop.example")
+    assert "Quantity: 2" in ready.body and "2,834.00 SAR" in ready.body
+    assert "Saudi Arabia" in ready.body and "السلام عليكم" in ready.body
+    record = lambda inquiry, _: sent.append(inquiry.email)  # noqa: E731
+    done = deliver(ready.supplier, log, mailbox(), automatic=True, send=record)
+    assert done and done.state is InquiryState.SENT
+    assert deliver(ready.supplier, log, mailbox(), automatic=False, send=record) is None
+    [again] = prepare(wanted, log, "Buyer", "SA", find=lambda _: "sales@shop.example")
+    assert again.state is InquiryState.SENT
+    assert sent == ["sales@shop.example"]
+
+
+def test_switch_daily_limit_and_failure_stop_automatic_messages(tmp_path: Path) -> None:
+    log = InquiryLog(tmp_path / "i.sqlite3")
+    shops = [f"s{n}.example" for n in range(3)]
+    for shop in shops:
+        prepare([(sofa(shop), 1)], log, "", "SA", find=lambda _: "a@shop.example")
+    limited = mailbox(supplier_daily_limit=1)
+
+    def refuse(*_: Any) -> None:
+        raise OSError("no server")
+
+    log.set_automatic(False)
+    assert deliver(shops[0], log, limited, automatic=True, send=refuse) is None
+    log.set_automatic(True)
+    failed = deliver(shops[0], log, limited, automatic=True, send=refuse)
+    assert failed and failed.state is InquiryState.FAILED
+    # A failure is retried only when the person asks.
+    assert deliver(shops[0], log, limited, automatic=True, send=lambda *_: None) is None
+    assert deliver(shops[0], log, limited, automatic=False, send=lambda *_: None)
+    assert deliver(shops[1], log, limited, automatic=True, send=lambda *_: None) is None
+
+
+def test_address_comes_from_the_shops_own_page_and_robots_rules() -> None:
+    page = (
+        '<a href="mailto:Care@shop.example">x</a> no-reply@shop.example logo@2x.png '
+        "a@agency.example"
+    )
+
+    def shop(robots: str) -> Any:
+        def read(url: str) -> str:
+            return robots if url.endswith("robots.txt") else page
+
+        return read
+
+    open_rules, closed = "User-agent: *\nAllow: /", "User-agent: *\nDisallow: /"
+    address = "https://www.shop.example"
+    assert find_address(address, read=shop(open_rules)) == "care@shop.example"
+    assert find_address(address, read=shop(closed)) is None
+
+
+def test_private_hosts_are_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = [(2, 1, 6, "", ("127.0.0.1", 443))]
+    monkeypatch.setattr(mail.socket, "getaddrinfo", lambda *_, **__: answer)
+    assert find_address("https://shop.example") is None
+
+
+def test_email_is_encrypted_and_plain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    steps: list[Any] = []
+
+    class Server:
+        def __init__(self, *_: Any, **__: Any) -> None: ...
+
+        def __enter__(self) -> Server:
+            return self
+
+        def __exit__(self, *_: Any) -> None: ...
+
+        def starttls(self) -> None:
+            steps.append("tls")
+
+        def login(self, *_: Any) -> None:
+            steps.append("login")
+
+        def send_message(self, message: EmailMessage) -> None:
+            steps.append(message)
+
+    monkeypatch.setattr(mail.smtplib, "SMTP", Server)
+    log = InquiryLog(tmp_path / "i.sqlite3")
+    [ready] = prepare([(sofa(), 1)], log, "", "SA", find=lambda _: "a@shop.example")
+    mail.send_email(ready, mailbox(supplier_smtp_port=587))
+    assert steps[:2] == ["tls", "login"]
+    assert steps[2]["To"] == "a@shop.example" and steps[2]["From"] == "Buyer <me@home.test>"
+
+
+def test_api_sends_by_itself_only_with_a_mailbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[str] = []
+    monkeypatch.setattr(studio_api, "prepare", lambda *a: prepare(
+        *a, find=lambda _: "a@shop.example"
+    ))
+    monkeypatch.setattr(studio_api, "deliver", lambda *a, **k: deliver(
+        *a, **k, send=lambda inquiry, _: sent.append(inquiry.supplier)
+    ))
+    app.dependency_overrides[studio_api.get_catalog] = lambda: shop_catalog(listing())
+    client = TestClient(app)
+    chosen = {"product_id": "shopify-5TZnRwt5oBg2qZ", "category": "sofa"}
+    client.post(f"{API}/products/catalog", json=chosen)
+    body = {"items": [{"product_id": chosen["product_id"]}]}
+    app.dependency_overrides[get_inquiry_settings] = lambda: InquirySettings(_env_file=None)
+    waiting = client.post(f"{API}/inquiries", json=body).json()
+    assert (waiting["mailbox_configured"], waiting["items"][0]["state"]) == (False, "ready")
+    send = {"supplier": waiting["items"][0]["supplier"]}
+    assert client.post(f"{API}/inquiries/send", json=send).status_code == 503
+    app.dependency_overrides[get_inquiry_settings] = lambda: mailbox()
+    client.post(f"{API}/inquiries/automatic", json={"automatic": False})
+    client.post(f"{API}/inquiries", json=body)
+    assert sent == []
+    client.post(f"{API}/inquiries/automatic", json={"automatic": True})
+    client.post(f"{API}/inquiries", json=body)
+    client.post(f"{API}/inquiries", json=body)
+    assert sent == ["shop.example"]
+    assert client.get(f"{API}/inquiries").json()["items"][0]["state"] == "sent"
+
+
+# --- room picture ----------------------------------------------------------------------
+
+
+def test_room_picture_job(tmp_path: Path) -> None:
+    client = TestClient(app)
+    Image.new("RGB", (832, 624), "white").save(view := BytesIO(), "PNG")
+    upload = {"files": {"view": ("v.png", view.getvalue(), "image/png")}}
+    form = {"room_type": "living_room", "style": "japandi"}
+    absent = RoomPhotoSettings(_env_file=None, room_photo_dir=tmp_path)
+    app.dependency_overrides[get_room_photo_settings] = lambda: absent
+    assert client.post(f"{API}/room-photo", data=form, **upload).status_code == 503
+
+    class Ready(RoomPhotoSettings):
+        @property
+        def configured(self) -> bool:
+            return True
+
+    prompts: list[str] = []
+
+    def drawer(layout: bytes, sheet: Any, prompt: str, _: Any) -> bytes:
+        prompts.append(prompt)
+        with Image.open(BytesIO(layout)) as picture:
+            assert picture.size == SIZE
+        return b"jpeg"
+
+    jobs = RoomPhotoJobs(drawer)
+    app.dependency_overrides[get_room_photo_settings] = lambda: Ready(_env_file=None)
+    app.dependency_overrides[studio_api.get_room_photo_jobs] = lambda: jobs
+    key = client.post(f"{API}/room-photo", data=form, **upload).json()["id"]
+    for _ in range(100):
+        if client.get(f"{API}/room-photo/{key}").json()["state"] != "running":
+            break
+        time.sleep(0.02)
+    assert client.get(f"{API}/room-photo/{key}/image").content == b"jpeg"
+    assert "living room" in prompts[0] and "Japandi" in prompts[0]
+    assert client.get(f"{API}/room-photo/nope/image").status_code == 404
+
+
+def test_product_sheet_holds_every_photo_in_the_order_described() -> None:
+    sheet = product_sheet([Image.new("RGB", (300, 200), c) for c in ("red", "blue", "green")])
+    assert sheet.size == SHEET
+    assert sheet.getpixel((SHEET[0] // 4, SHEET[1] // 4)) == (255, 0, 0)
+    assert sheet.getpixel((SHEET[0] * 3 // 4, SHEET[1] // 4)) == (0, 0, 255)
+    prompt = describe("bedroom", "", [("bed", 1), ("nightstand", 2)])
+    assert "photo 1: the bed; photo 2: the nightstand (2 identical pieces" in prompt
+    assert "add no windows" in prompt

@@ -54,7 +54,15 @@
   </section>
 
   <section aria-labelledby="products-title">
-    <h2 id="products-title">منتجات Alibaba</h2>
+    <h2 id="products-title">منتجات الأثاث</h2>
+    <form id="search-form" hidden>
+      <div class="row">
+        <label class="grow">ابحث عن قطعة (الأدق بالإنجليزية) <input id="search-text" dir="auto" minlength="2" maxlength="200" required placeholder="beige fabric sofa"></label>
+        <label>النوع <select id="search-category" required></select></label>
+        <button class="primary">بحث</button>
+      </div>
+      <div id="search-results"></div>
+    </form>
     <details id="alibaba" hidden>
       <summary id="alibaba-title">ربط حساب Alibaba</summary>
       <p class="hint" id="alibaba-hint"></p>
@@ -114,11 +122,21 @@
 
   <section aria-labelledby="design-title">
     <h2 id="design-title">التصميم</h2>
+    <div id="styles" role="group" aria-label="طراز التصميم"></div>
+    <label class="check" id="auto-line" hidden><input id="auto" type="checkbox" checked> ابحث تلقائياً عن منتجات حقيقية لكل قطعة</label>
     <div class="row">
       <label>الميزانية ($، اختياري) <input id="budget" type="number" inputmode="decimal" min="1"></label>
       <button type="button" id="design" class="primary big">صمّم الأثاث</button>
     </div>
     <div id="result"></div>
+  </section>
+
+  <section id="suppliers" aria-labelledby="suppliers-title" hidden>
+    <h2 id="suppliers-title">مراسلة الموردين</h2>
+    <p id="mailbox-hint" class="hint"></p>
+    <label class="check" id="send-auto-line"><input id="send-auto" type="checkbox"> أرسل الاستفسارات تلقائياً بعد كل تصميم، دون مراجعتي</label>
+    <button type="button" id="ask" hidden>جهّز رسائل موردي هذا التصميم</button>
+    <div id="inquiries"></div>
   </section>
 
   <section>

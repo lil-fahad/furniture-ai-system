@@ -75,6 +75,21 @@ th,td{text-align:start;padding:8px;border-bottom:1px solid var(--line);font-vari
 .model3d label{margin:0 0 8px}
 .scene{max-width:620px;margin:0 auto 12px;border-radius:8px;overflow:hidden;background:var(--floor);touch-action:none}
 .scene canvas{display:block}
+#styles{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin-bottom:12px}
+#styles button{padding:8px 10px;text-align:start}
+.swatch{display:flex;height:26px;border-radius:5px;overflow:hidden;margin-bottom:6px;border:1px solid var(--line)}
+.swatch rect{stroke:none}
+.check{display:flex;gap:10px;align-items:center;min-height:44px;margin:0 0 8px}
+.check input{width:22px;height:22px;min-height:0;margin:0;flex:none;accent-color:var(--accent)}
+.thumb{display:grid;grid-template-columns:72px minmax(0,1fr);gap:12px;align-items:start}
+.thumb a,.product a{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;text-align:right}
+.thumb img{width:72px;height:72px;object-fit:cover;border-radius:6px;background:var(--floor)}
+.photo{display:block;width:100%;max-width:832px;margin:0 auto 8px;border-radius:8px}
+.message-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.9rem;background:var(--bg);border-radius:7px;padding:10px;max-height:320px;overflow:auto}
+.inquiry{border-top:1px solid var(--line);padding:12px 0}
+.product>button:not(.quiet){padding-inline:16px!important}
+.inquiry button,.inquiry .button{margin:8px 0 0;margin-inline-end:8px}
+.result-room>button,#ask{margin-bottom:12px}
 #read-page,#alibaba button{margin-bottom:12px}
 #searches a{display:inline-block;padding:8px 0}
 @media(max-width:520px){.row{grid-template-columns:1fr 1fr}.opening{grid-template-columns:1fr 1fr}.opening button{justify-self:start}.product{grid-template-columns:52px minmax(0,1fr)}.product>button{grid-column:2;justify-self:start;padding-inline:0}.product img,.product .noimg{width:52px;height:52px}}

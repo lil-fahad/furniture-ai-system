@@ -24,7 +24,7 @@ PACKAGES = (
 )
 
 
-def _download(url: str, target: Path) -> str:
+def download(url: str, target: Path) -> str:
     digest = hashlib.sha256()
     part = target.with_suffix(".part")
     with urllib.request.urlopen(url, timeout=60) as source, part.open("wb") as output:  # noqa: S310
@@ -49,11 +49,11 @@ def main() -> None:
     git = ["git", "-C", str(code)]
     subprocess.run([*git, "fetch", "-q", "--depth", "1", CODE_URL, CODE_COMMIT], check=True)
     subprocess.run([*git, "checkout", "-q", "--detach", CODE_COMMIT], check=True)
-    _download(f"{WEIGHTS_URL}/config.yaml", weights / "config.yaml")
+    download(f"{WEIGHTS_URL}/config.yaml", weights / "config.yaml")
     checkpoint = weights / "model.ckpt"
     if not checkpoint.is_file():
         unverified = weights / "unverified.ckpt"
-        if _download(f"{WEIGHTS_URL}/model.ckpt", unverified) != WEIGHTS_SHA256:
+        if download(f"{WEIGHTS_URL}/model.ckpt", unverified) != WEIGHTS_SHA256:
             unverified.unlink()
             sys.exit("The downloaded model does not match its expected checksum")
         unverified.replace(checkpoint)

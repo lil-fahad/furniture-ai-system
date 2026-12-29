@@ -49,6 +49,66 @@ CATEGORIES: dict[str, Category] = {
 
 
 @dataclass(frozen=True)
+class Style:
+    """A ready design direction: what to search for, and how the room is finished."""
+
+    label_ar: str
+    search_words: str
+    wall: str
+    floor: str
+    textile: str
+    wood: str
+    metal: str
+    # How the room picture is described to the image model.
+    look: str
+    # Words for pieces where the general words would find the wrong thing.
+    searches: tuple[tuple[str, str], ...] = ()
+
+
+STYLES: dict[str, Style] = {
+    "modern_warm": Style(
+        "مودرن دافئ", "modern beige", "#efe7da", "#c9a57b", "#d9c8ae", "#a9774a", "#3a3632",
+        "warm modern interior, beige and cream textiles, light oak wood, soft daylight",
+    ),
+    "arabic": Style(
+        "عربي أصيل", "arabic traditional", "#efe2cb", "#b98a5c", "#8c2f2b", "#6b3f23", "#b08a3e",
+        "elegant Arabic majlis interior, deep red and sand textiles, carved dark wood, "
+        "brass details, geometric pattern rug, warm lamp light",
+        (("coffee_table", "carved wood moroccan coffee table"),
+         ("console_table", "carved wood console table"),
+         ("tv_stand", "dark wood tv stand cabinet"),
+         ("sofa", "arabic majlis sofa")),
+    ),
+    "japandi": Style(
+        "ياباني هادئ", "japandi wood", "#f1eee7", "#d3b78f", "#e4ddd0", "#c29a68", "#2f2f2d",
+        "calm Japandi interior, natural light wood, linen textiles, low furniture",
+    ),
+    "classic": Style(
+        "كلاسيك فاخر", "classic luxury", "#ece6dc", "#8f6a48", "#b9a27f", "#5b3822", "#b59248",
+        "classic luxury interior, wall mouldings, velvet textiles, dark wood, gold details",
+    ),
+    "industrial": Style(
+        "صناعي", "industrial wood metal", "#cfcac3", "#8a6d52", "#7c6a58", "#7b5535", "#26282a",
+        "industrial loft interior, dark metal frames, rustic wood, leather, textured plaster walls",
+    ),
+    "minimal": Style(
+        "بسيط أبيض", "minimalist white", "#f6f6f3", "#d8d2c7", "#dcdfdd", "#cdb492", "#8b9093",
+        "bright minimalist interior, white walls, pale wood, light grey textiles",
+    ),
+}
+
+
+def search_words(category: str, style: str = "") -> str:
+    """One search phrase for a piece, in a ready style or the person's own words."""
+    preset = STYLES.get(style)
+    if preset is None:
+        return " ".join(f"{style} {CATEGORIES[category].search_query}".split())
+    return dict(preset.searches).get(category) or (
+        f"{preset.search_words} {CATEGORIES[category].search_query}"
+    )
+
+
+@dataclass(frozen=True)
 class Slot:
     key: str
     category: str

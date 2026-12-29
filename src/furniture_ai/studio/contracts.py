@@ -123,6 +123,7 @@ def alibaba_product_id(url: str) -> str:
 class ProductSource(StrEnum):
     MARKETPLACE_API = "marketplace_api"
     ALIBABA_API = "alibaba_api"
+    SHOPIFY_CATALOG = "shopify_catalog"
     USER_LINK = "user_link"
 
 
@@ -138,20 +139,44 @@ class ModelSource(StrEnum):
     SUPPLIER_FILE = "supplier_file"
 
 
+# Digits are Alibaba's own ids; other catalogues carry their name in front.
+PRODUCT_ID = r"^(?:\d{6,20}|shopify-[A-Za-z0-9]{6,60})$"
+
+
+def shop_url(value: str) -> str:
+    """An https page on a public host name, as a catalogue returned it."""
+    parts = urlsplit(value.strip())
+    host = (parts.hostname or "").lower()
+    if (
+        parts.scheme != "https"
+        or parts.username
+        or parts.password
+        or parts.port
+        or not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+", host)
+    ):
+        raise ValueError("The link must be a plain https shop link")
+    return value.strip()
+
+
 class StudioProduct(_Strict):
     """A real listing, with where every important fact came from."""
 
-    id: str = Field(pattern=r"^\d{6,20}$")
+    id: str = Field(pattern=PRODUCT_ID)
     title: str = Field(min_length=1, max_length=400)
     category: str
     url: str = Field(max_length=2000)
     image_url: str | None = Field(default=None, max_length=2000)
     price_min_usd: float | None = Field(default=None, ge=0)
     price_max_usd: float | None = Field(default=None, ge=0)
+    # The shop's own price and currency, when it is not in dollars.
+    price_text: str | None = Field(default=None, max_length=60)
     minimum_order: int | None = Field(default=None, ge=1)
     unit: str | None = Field(default=None, max_length=60)
     supplier_name: str | None = Field(default=None, max_length=300)
     supplier_verified: bool | None = None
+    supplier_url: str | None = Field(default=None, max_length=2000)
+    # The design style this product was searched for.
+    style: str | None = Field(default=None, max_length=40)
     width_cm: float | None = Field(default=None, gt=0)
     depth_cm: float | None = Field(default=None, gt=0)
     height_cm: float | None = Field(default=None, gt=0)
@@ -164,7 +189,16 @@ class StudioProduct(_Strict):
     model_turn: int = Field(default=0, ge=0, le=3)
 
     _category = field_validator("category")(_known_category)
-    _url = field_validator("url")(alibaba_url)
+
+    @model_validator(mode="after")
+    def links_match_the_source(self) -> Self:
+        if self.source is ProductSource.SHOPIFY_CATALOG:
+            shop_url(self.url)
+        else:
+            alibaba_url(self.url)
+        if self.supplier_url:
+            shop_url(self.supplier_url)
+        return self
 
     @property
     def placeable(self) -> bool:
@@ -207,6 +241,8 @@ class ProductFetchRequest(_Strict):
     categories: list[str] = Field(min_length=1, max_length=len(CATEGORIES))
     style: str = Field(default="", max_length=60)
     price_max_usd: float | None = Field(default=None, gt=0, le=1_000_000)
+    # Started by the design button: never spends paid SearchApi requests.
+    automatic: bool = False
 
     @field_validator("categories")
     @classmethod
@@ -286,10 +322,80 @@ class Photo3DStatus(_Strict):
     message: str | None = None
 
 
+class ProductSearchResult(_Strict):
+    """What the search tool answers: the query as sent, and products with their sources."""
+
+    query: str
+    category: str
+    products: list[StudioProduct]
+
+
+class CatalogSave(_Strict):
+    product_id: str = Field(pattern=r"^shopify-[A-Za-z0-9]{6,60}$")
+    category: str
+    style: str = Field(default="", max_length=40)
+
+    _category = field_validator("category")(_known_category)
+
+
+class InquiryState(StrEnum):
+    READY = "ready"
+    SENDING = "sending"
+    SENT = "sent"
+    FAILED = "failed"
+    # The shop shows no email, so the person uses its contact page.
+    NO_ADDRESS = "no_address"
+
+
+class Inquiry(_Strict):
+    """One message to one shop."""
+
+    supplier: str = Field(min_length=1, max_length=300)
+    name: str
+    page: str
+    email: str | None = None
+    product_ids: list[str]
+    subject: str
+    body: str
+    state: InquiryState
+    created_at: str
+    sent_at: str | None = None
+
+
+class InquiryItem(_Strict):
+    product_id: str = Field(pattern=PRODUCT_ID)
+    quantity: int = Field(default=1, ge=1, le=1000)
+
+
+class InquiryRequest(_Strict):
+    items: list[InquiryItem] = Field(min_length=1, max_length=100)
+
+
+class InquirySwitch(_Strict):
+    automatic: bool
+
+
+class InquirySend(_Strict):
+    supplier: str = Field(min_length=1, max_length=300)
+
+
+class InquiryList(_Strict):
+    mailbox_configured: bool
+    automatic: bool
+    daily_limit: int
+    items: list[Inquiry]
+
+
+class RoomPhotoStarted(_Strict):
+    id: str
+
+
 class StudioDesignRequest(_Strict):
     manual_rooms: list[ManualRoom] = Field(default_factory=list, max_length=MAX_ROOMS)
     plan: PlanInput | None = None
     budget_usd: float | None = Field(default=None, gt=0, le=10_000_000)
+    # Products found for this style go first.
+    style: str = Field(default="", max_length=40)
     # "<room id>:<slot key>" or a category name, mapped to a saved product id.
     choices: dict[str, str] = Field(default_factory=dict, max_length=400)
 
