@@ -44,7 +44,7 @@ svg{display:block;width:100%;height:auto}
 #plan-canvas text{fill:#0c3b2c;stroke:#fff;paint-order:stroke;font-weight:700;text-anchor:middle}
 .product{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:12px;align-items:start;border-top:1px solid var(--line);padding:12px 0}
 .product img,.product .noimg{width:64px;height:64px;object-fit:cover;border-radius:6px;background:var(--floor)}
-.product a,.items a{color:var(--accent);overflow-wrap:anywhere}
+a{color:var(--accent);overflow-wrap:anywhere}
 .product small,.items small{display:block;color:var(--soft)}
 .size-form{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-top:8px}
 .size-form label{width:92px;margin:0}
