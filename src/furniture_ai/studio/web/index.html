@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>مصمم أثاث المنزل</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <h1>مصمم أثاث المنزل</h1>
+  <p>من مخطط بيتك أو قياسات غرفك إلى توزيع أثاث بمقاسات صحيحة.</p>
+</header>
+<main>
+  <div id="message" role="status" aria-live="polite" hidden></div>
+
+  <section id="access" hidden>
+    <h2>مفتاح الدخول</h2>
+    <p>هذا الخادم محمي. أدخل مفتاح الخدمة للمتابعة.</p>
+    <form id="access-form" class="row">
+      <label class="grow">المفتاح <input id="access-key" type="password" autocomplete="off" required></label>
+      <button class="primary">دخول</button>
+    </form>
+  </section>
+
+  <section aria-labelledby="rooms-title">
+    <h2 id="rooms-title">الغرف</h2>
+    <div class="tabs" role="group" aria-label="طريقة إدخال الغرف">
+      <button type="button" id="mode-manual" aria-pressed="true">قياسات يدوية</button>
+      <button type="button" id="mode-plan" aria-pressed="false">صورة المخطط</button>
+    </div>
+
+    <div id="manual-pane">
+      <div id="manual-rooms"></div>
+      <button type="button" id="add-room">إضافة غرفة</button>
+    </div>
+
+    <div id="plan-pane" hidden>
+      <label class="file">اختر صورة المخطط (PNG أو JPG)
+        <input id="plan-file" type="file" accept="image/png,image/jpeg,image/webp">
+      </label>
+      <div id="plan-work" hidden>
+        <p class="hint">راجع الغرف المكتشفة. لإضافة غرفة ناقصة، اضغط «رسم غرفة» ثم اسحب فوقها.</p>
+        <div id="plan-canvas"></div>
+        <button type="button" id="draw-room" aria-pressed="false">رسم غرفة</button>
+        <div id="plan-scale" class="row">
+          <label>غرفة تعرف قياسها <select id="scale-room"></select></label>
+          <label>الضلع <select id="scale-side"><option value="width">الأفقي في الصورة</option><option value="length">الرأسي في الصورة</option></select></label>
+          <label>طوله الحقيقي (متر) <input id="scale-cm" type="number" inputmode="decimal" min="0.8" max="100" step="0.01"></label>
+        </div>
+        <p id="scale-hint" class="hint" hidden>هذا الطول تقدير على أساس أن عرض الباب 90 سم. صححه بقياسك الحقيقي قبل الشراء.</p>
+        <div id="plan-rooms"></div>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="products-title">
+    <h2 id="products-title">منتجات الأثاث</h2>
+    <form id="search-form" hidden>
+      <div class="row">
+        <label class="grow">ابحث عن قطعة (الأدق بالإنجليزية) <input id="search-text" dir="auto" minlength="2" maxlength="200" required placeholder="beige fabric sofa"></label>
+        <label>النوع <select id="search-category" required></select></label>
+        <button class="primary">بحث</button>
+      </div>
+      <div id="search-results"></div>
+    </form>
+    <details id="alibaba" hidden>
+      <summary id="alibaba-title">ربط حساب Alibaba</summary>
+      <p class="hint" id="alibaba-hint"></p>
+      <button type="button" id="alibaba-connect" class="primary">تسجيل الدخول في Alibaba والموافقة</button>
+      <form id="alibaba-finish">
+        <label>إن لم ترجع إلى التطبيق تلقائياً، الصق رابط الصفحة التي وصلت إليها <input id="alibaba-address" dir="ltr" required maxlength="4000" autocomplete="off"></label>
+        <button>إكمال الربط</button>
+      </form>
+      <button type="button" id="alibaba-disconnect" class="quiet">فصل الحساب</button>
+    </details>
+    <form id="assistant-form" hidden>
+      <label>صف ما تريده <textarea id="wish" required minlength="2" maxlength="500" rows="2" placeholder="كنبة بيج مودرن وطاولات خشب فاتح"></textarea></label>
+      <div class="row">
+        <label>أعلى سعر للقطعة ($، اختياري) <input id="wish-price" type="number" inputmode="decimal" min="1"></label>
+        <button class="primary">ابحث بالذكاء المحلي</button>
+      </div>
+      <p class="hint" id="assistant-hint"></p>
+      <ul id="searches" class="items"></ul>
+    </form>
+    <p id="assistant-off" class="hint" hidden>الذكاء المحلي غير مفعّل على هذا الخادم.</p>
+    <div id="fetch-pane" hidden>
+      <div class="row">
+        <label class="grow">الطراز (بالإنجليزية، اختياري) <input id="fetch-style" maxlength="60" placeholder="modern"></label>
+        <label>أعلى سعر للقطعة ($) <input id="fetch-price" type="number" inputmode="decimal" min="1"></label>
+      </div>
+      <button type="button" id="fetch" class="primary">جلب منتجات لغرفي</button>
+      <p class="hint" id="fetch-hint"></p>
+    </div>
+    <p id="fetch-off" class="hint" hidden>البحث التلقائي غير مفعّل على هذا الخادم. يمكنك إضافة منتجات بروابطها.</p>
+    <div id="products"></div>
+    <details id="add-product">
+      <summary>إضافة منتج برابطه</summary>
+      <form id="product-form">
+        <label>رابط المنتج في Alibaba <input name="url" type="url" dir="ltr" required placeholder="https://www.alibaba.com/product-detail/..."></label>
+        <div id="reader" hidden>
+          <label>نص صفحة المنتج <textarea id="page-text" rows="3" dir="auto" maxlength="300000"></textarea></label>
+          <p class="hint">في صفحة المنتج: حدد الكل ثم انسخ، والصق هنا. يعبئ الذكاء المحلي الخانات من النص وتراجعها قبل الحفظ.</p>
+          <button type="button" id="read-page">اقرأ النص وعبّئ الخانات</button>
+          <p class="note" id="read-note" hidden></p>
+        </div>
+        <label>اسم المنتج <input name="title" required minlength="2" maxlength="400"></label>
+        <div class="row">
+          <label>النوع <select name="category" id="product-category" required></select></label>
+          <label>العرض (سم) <input name="width_cm" type="number" inputmode="decimal" min="1" step="0.1" required></label>
+          <label>العمق (سم) <input name="depth_cm" type="number" inputmode="decimal" min="1" step="0.1" required></label>
+          <label>الارتفاع (سم) <input name="height_cm" type="number" inputmode="decimal" min="1" step="0.1"></label>
+        </div>
+        <p class="hint" id="size-hint"></p>
+        <div class="row">
+          <label>السعر ($) <input name="price_usd" type="number" inputmode="decimal" min="0" step="0.01"></label>
+          <label>أقل كمية للطلب <input name="minimum_order" type="number" inputmode="numeric" min="1" step="1"></label>
+        </div>
+        <button class="primary">حفظ المنتج</button>
+      </form>
+    </details>
+  </section>
+
+  <section aria-labelledby="design-title">
+    <h2 id="design-title">التصميم</h2>
+    <div id="styles" role="group" aria-label="طراز التصميم"></div>
+    <label class="check" id="auto-line" hidden><input id="auto" type="checkbox" checked> ابحث تلقائياً عن منتجات حقيقية لكل قطعة</label>
+    <label class="check"><input id="decor" type="checkbox" checked> أكمل الغرف بالسجاد والإضاءة واللوحات والنباتات</label>
+    <div class="row">
+      <label>الميزانية ($، اختياري) <input id="budget" type="number" inputmode="decimal" min="1"></label>
+      <button type="button" id="design" class="primary big">صمّم الأثاث</button>
+    </div>
+    <div id="result"></div>
+  </section>
+
+  <section id="suppliers" aria-labelledby="suppliers-title" hidden>
+    <h2 id="suppliers-title">مراسلة الموردين</h2>
+    <p id="mailbox-hint" class="hint"></p>
+    <label class="check" id="send-auto-line"><input id="send-auto" type="checkbox"> أرسل الاستفسارات تلقائياً بعد كل تصميم، دون مراجعتي</label>
+    <button type="button" id="ask" hidden>جهّز رسائل موردي هذا التصميم</button>
+    <div id="inquiries"></div>
+  </section>
+
+  <section>
+    <details>
+      <summary>طلب موعد مع مصمم</summary>
+      <form id="booking-form">
+        <div class="row">
+          <label>الاسم <input name="customer_name" required minlength="2" maxlength="120" autocomplete="name"></label>
+          <label>الجوال أو البريد <input name="contact" required minlength="3" maxlength="200"></label>
+          <label>الموعد <input name="requested_at" type="datetime-local" required></label>
+        </div>
+        <label>ملاحظات <textarea name="notes" maxlength="2000" rows="2"></textarea></label>
+        <button>إرسال الطلب</button>
+      </form>
+    </details>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
