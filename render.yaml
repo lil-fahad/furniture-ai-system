@@ -1,0 +1,16 @@
+# One-click deploy of the home studio on Render (see docs/HOME_STUDIO_AR.md).
+services:
+  - type: web
+    name: furniture-home-studio
+    runtime: docker
+    plan: 0.5c-512mb
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      # The password the app asks for. Render makes it up; copy it from the Environment page.
+      - key: SERVICE_API_KEY
+        generateValue: true
+      - key: PORT
+        value: "8000"

@@ -5,7 +5,7 @@
   const WALLS = { bottom: "السفلي", top: "العلوي", right: "الأيمن", left: "الأيسر" };
   const state = {
     mode: "manual", manual: [], plan: null, planUrl: null, products: [], options: null,
-    result: null, view: {}, choices: {}, layouts: {}, style: "modern_warm", searched: new Set(), inquiries: null, photos: {}, key: sessionStorage.getItem("service-key") || "",
+    result: null, view: {}, choices: {}, layouts: {}, style: "modern_warm", searched: new Set(), inquiries: null, photos: {}, key: localStorage.getItem("service-key") || "",
   };
   let counter = 0;
 
@@ -765,7 +765,7 @@
   $("access-form").onsubmit = (event) => {
     event.preventDefault();
     state.key = $("access-key").value.trim();
-    sessionStorage.setItem("service-key", state.key);
+    localStorage.setItem("service-key", state.key);
     busy(event.submitter, start);
   };
   $("product-form").onsubmit = (event) => {
